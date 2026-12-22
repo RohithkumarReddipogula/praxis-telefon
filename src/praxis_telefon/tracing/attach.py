@@ -10,7 +10,6 @@ import asyncio
 import logging
 import os
 import threading
-import time
 import uuid
 from typing import Any
 
@@ -92,11 +91,10 @@ def attach_tracing(session: Any, ctx: Any, settings: Settings) -> CallTracer | N
         )
         if not tracer.enabled:
             return None
-        started = time.time()
         _wire(session, tracer)
 
         async def shutdown(*_: Any) -> None:
-            tracer.finish(time.time() - started)
+            tracer.finish()
             try:
                 await asyncio.wait_for(asyncio.to_thread(tracer.flush), FLUSH_TIMEOUT_S)
             except Exception as exc:  # timeout or failure: the call is over anyway

@@ -186,6 +186,10 @@ Done and pushed:
   exception class; keep it that way (tests in `tests/test_tracing.py`).
 - Langfuse cannot backdate spans, so `stt`/`llm` spans carry the real duration as `latency_ms`
   metadata (native latency ~0); tool spans have real times.
+- The root `call` span is ended at the start (Langfuse sends a span only when it ends; a Ctrl+C
+  killed the shutdown before it ran), so the call's total length is not recorded. The export mask
+  touches only text attributes (input, output, metadata): masking the cost JSON made Langfuse drop
+  the cost (both bugs from the first real console call, regression tests in `tests/test_tracing.py`).
 - The cloud agent has no tracing until the user adds the `LANGFUSE_*` keys and `TRACING_ENABLED`
   to `.env.demo` themselves (user 2026-12-22: do not touch `.env.demo` or deploy).
 

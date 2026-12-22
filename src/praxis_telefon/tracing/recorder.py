@@ -95,6 +95,9 @@ class CallTracer:
             as_type="span",
             metadata={"call_id": call_id, "content_captured": self._capture},
         )
+        # Ended at once: Langfuse sends a span only when it ends, and a call that is cut
+        # off (Ctrl+C, hang-up) may never reach the shutdown. Children still attach to it.
+        self._root.end()
 
     def _text(self, value: str) -> Any:
         return self._masker.text(value, self._trace_id)
@@ -192,15 +195,14 @@ class CallTracer:
 
         self._safely(run, "tool span end")
 
-    def finish(self, duration_s: float | None = None) -> None:
-        """End open spans and the call's root span, then forget the call's names."""
+    def finish(self) -> None:
+        """End open tool spans, then forget the call's names. The root span was ended at the
+        start (see ``_start``), so the call's length is not recorded."""
 
         def run() -> None:
             for span, _ in self._tools.values():
                 span.end()
             self._tools.clear()
-            self._root.update(metadata={"latency_ms": _ms(duration_s)})
-            self._root.end()
 
         self._safely(run, "finish")
         self._registry.forget(self._trace_id)

@@ -156,7 +156,7 @@ def test_trace_has_stt_llm_and_tool_spans_with_latency() -> None:
     tracer.llm_call(llm_metrics())
     tracer.tool_started("c1", "find_slots", "{}", 10.0)
     tracer.tool_ended("c1", "done", "ok", 10.35)
-    tracer.finish(30.0)
+    tracer.finish()
     root, stt, llm, tool = client.spans
     assert root.kwargs["trace_context"] == {"trace_id": TRACE}
     assert stt.kwargs["name"] == "stt" and stt.kwargs["metadata"]["latency_ms"] == 250.0
@@ -186,7 +186,7 @@ def test_no_text_is_sent_without_capture_content() -> None:
     tracer.llm_call(llm_metrics(), reply_text="Guten Tag Frau Mustermann")
     tracer.tool_started("c1", "book", json.dumps({"patient_name": NAME}), 1.0)
     tracer.tool_ended("c1", "done", f"Gebucht fuer {NAME}", 2.0)
-    tracer.finish(3.0)
+    tracer.finish()
     blob = json.dumps([(s.kwargs, s.updates) for s in client.spans], default=str)
     assert "Mustermann" not in blob and "1980" not in blob and "Guten Tag" not in blob
     assert all(s.kwargs.get("input") is None for s in client.spans)
@@ -200,7 +200,7 @@ def test_with_capture_content_names_and_birth_dates_are_masked() -> None:
     args = json.dumps({"patient_name": NAME, "date_of_birth": "1980-03-12", "slot_id": 4})
     tracer.tool_started("c1", "book", args, 1.0)
     tracer.tool_ended("c1", "done", f"Termin fuer {NAME} am 1980-03-12 gebucht", 2.0)
-    tracer.finish(3.0)
+    tracer.finish()
     blob = json.dumps([(s.kwargs, s.updates) for s in client.spans], default=str)
     assert "Mustermann" not in blob and "Erika" not in blob
     assert "1980" not in blob and "12.03" not in blob
@@ -242,7 +242,7 @@ def test_names_are_forgotten_after_the_call() -> None:
     tracer, masker, registry = make(client, capture=True)
     tracer.caller_turn(f"Hier ist {NAME}", {}, None)
     assert "erika" in registry.names(TRACE)
-    tracer.finish(1.0)
+    tracer.finish()
     assert not registry.names(TRACE)
     assert masker.text("Erika") == "Erika"
 
@@ -285,7 +285,7 @@ def test_a_failing_client_never_raises_and_turns_tracing_off() -> None:
     tracer.llm_call(llm_metrics())
     tracer.tool_started("c", "find_slots", "{}", 0.0)
     tracer.tool_ended("c", "done", None, 1.0)
-    tracer.finish(1.0)
+    tracer.finish()
     tracer.flush()
 
 
@@ -318,3 +318,35 @@ def test_shutdown_flush_timeout_is_swallowed(monkeypatch: pytest.MonkeyPatch) ->
     tracer = attach_tracing(session, ctx, settings(TRACING_ENABLED="true"))
     assert tracer is not None
     asyncio.run(callbacks[0]())  # must not raise
+
+
+# --- bugs found in the first real console call (2026-12-22) ---------------------------
+
+
+def test_export_masking_leaves_numeric_attributes_alone() -> None:
+    """Bug: the phone-number rule masked digit runs in the cost JSON ("0.000072935" became
+    "0.[number]"), Langfuse could not read it and dropped the cost of 9 of 10 LLM spans."""
+    hook = otel_hook(Masker(NameRegistry()))
+    ident = OtelSpanIdentifier(TRACE, "1" * 16)
+    attributes = {
+        "langfuse.observation.cost_details": '{"input": 0.000072935, "output": 0.0000235}',
+        "langfuse.observation.usage_details": '{"input": 6451, "total": 123456789012}',
+        "langfuse.observation.model.name": "anthropic/claude-haiku-5.5",
+        "langfuse.observation.output": "Rufnummer 030 23125 456",
+    }
+    result = hook(params=SimpleNamespace(spans={ident: SimpleNamespace(attributes=attributes)}))
+    changed = result.span_patches[ident].set_attributes
+    assert set(changed) == {"langfuse.observation.output"}  # only the text attribute
+    assert "[number]" in changed["langfuse.observation.output"]
+
+
+def test_root_span_is_sent_when_the_call_starts_not_at_shutdown() -> None:
+    """Bug: the root "call" span was ended only at shutdown; a Ctrl+C killed the process
+    before that, so none of the three traces had it (no call id, no flags)."""
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    root = client.spans[0]
+    assert root.ended  # exported although finish() was never called
+    assert root.kwargs["metadata"]["call_id"] == "RM_test"
+    tracer.caller_turn("Hallo", {}, None)  # children still attach to the ended root
+    assert client.spans[1].kind == "child"

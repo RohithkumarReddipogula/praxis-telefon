@@ -151,7 +151,7 @@ def otel_hook(masker: Masker) -> Any:
                 trace_id = _hex(getattr(identifier, "trace_id", None))
                 changed: dict[str, Any] = {}
                 for key, val in span.attributes.items():
-                    if isinstance(val, str):
+                    if isinstance(val, str) and _holds_text(key):
                         masked = masker.text(val, trace_id)
                         if masked != val:
                             changed[key] = masked
@@ -169,6 +169,16 @@ def otel_hook(masker: Masker) -> Any:
         return MaskOtelSpansResult(span_patches=patches)
 
     return hook
+
+
+_TEXT_KEYS = (".input", ".output", ".metadata", "status_message")
+
+
+def _holds_text(key: str) -> bool:
+    """Only attributes that can hold text are masked. Numeric ones (cost, usage, model
+    parameters) must stay intact: masking a long digit run in the cost JSON made Langfuse
+    drop the cost (first real console call, 2026-12-22)."""
+    return key.startswith("langfuse.") and any(part in key for part in _TEXT_KEYS)
 
 
 def _hex(trace_id: Any) -> str | None:
