@@ -350,3 +350,135 @@ def test_root_span_is_sent_when_the_call_starts_not_at_shutdown() -> None:
     assert root.kwargs["metadata"]["call_id"] == "RM_test"
     tracer.caller_turn("Hallo", {}, None)  # children still attach to the ended root
     assert client.spans[1].kind == "child"
+
+
+# --- provider of each LLM request (cache misses: sort=latency switches providers) ------
+
+
+class FakeChunk:
+    def __init__(self, id: str, provider: str | None) -> None:
+        self.id = id
+        self.model_extra = {"provider": provider} if provider is not None else {}
+
+
+class FakeStream:
+    """Stands in for openai's AsyncStream: an async iterator in ``_iterator``."""
+
+    def __init__(self, chunks: list[Any], fail_at: int | None = None) -> None:
+        self._chunks, self._fail_at = chunks, fail_at
+        self._iterator = self._gen()
+        self.closed = False
+
+    async def _gen(self) -> Any:
+        for i, chunk in enumerate(self._chunks):
+            if i == self._fail_at:
+                raise ConnectionError("stream broke")
+            yield chunk
+
+    def __aiter__(self) -> Any:
+        return self._iterator
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def drain(stream: Any) -> list[Any]:
+    return [chunk async for chunk in stream]
+
+
+def test_tap_passes_chunks_through_unchanged_and_records_the_provider() -> None:
+    import asyncio
+
+    from praxis_telefon.tracing.provider import ProviderLog, tap_stream
+
+    log = ProviderLog()
+    chunks = [FakeChunk("gen-1", "Amazon Bedrock"), FakeChunk("gen-1", None)]
+    stream = FakeStream(chunks)
+    assert tap_stream(stream, log) is True
+    assert asyncio.run(drain(stream)) == chunks  # same objects, same order
+    assert log.pop("gen-1") == "Amazon Bedrock"
+    assert log.pop("gen-1") is None  # taken once
+
+
+def test_tap_never_changes_what_the_consumer_sees_when_recording_fails() -> None:
+    import asyncio
+
+    from praxis_telefon.tracing.provider import ProviderLog, tap_stream
+
+    class Exploding(ProviderLog):
+        def note(self, chunk: Any) -> None:
+            raise RuntimeError("boom")
+
+    chunks = [FakeChunk("g", "Google")]
+    stream = FakeStream(chunks)
+    tap_stream(stream, Exploding())
+    assert asyncio.run(drain(stream)) == chunks
+
+
+def test_tap_passes_stream_errors_on_to_the_consumer() -> None:
+    import asyncio
+
+    from praxis_telefon.tracing.provider import ProviderLog, tap_stream
+
+    stream = FakeStream([FakeChunk("g", "Google"), FakeChunk("g", None)], fail_at=1)
+    tap_stream(stream, ProviderLog())
+    with pytest.raises(ConnectionError):
+        asyncio.run(drain(stream))
+
+
+def test_tap_skips_a_stream_it_does_not_recognise() -> None:
+    from praxis_telefon.tracing.provider import ProviderLog, tap_stream
+
+    assert tap_stream(object(), ProviderLog()) is False
+
+
+def test_install_wraps_create_and_returns_the_same_stream_object() -> None:
+    import asyncio
+
+    from praxis_telefon.tracing.provider import ProviderLog, install
+
+    stream = FakeStream([FakeChunk("gen-9", "Anthropic")])
+
+    class Completions:
+        async def create(self, *args: Any, **kwargs: Any) -> Any:
+            assert kwargs == {"model": "m"}  # arguments are passed on untouched
+            return stream
+
+    completions = Completions()
+    llm = SimpleNamespace(_client=SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    log = ProviderLog()
+    assert install(llm, log) is True
+
+    async def run() -> Any:
+        got = await completions.create(model="m")
+        await drain(got)
+        return got
+
+    assert asyncio.run(run()) is stream
+    assert log.pop("gen-9") == "Anthropic"
+
+
+def test_install_is_a_noop_for_a_llm_without_a_client() -> None:
+    from praxis_telefon.tracing.provider import ProviderLog, install
+
+    assert install(object(), ProviderLog()) is False
+    assert install(SimpleNamespace(_client=None), ProviderLog()) is False
+
+
+def test_llm_span_carries_the_provider_when_known() -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.llm_call(llm_metrics(), provider="Amazon Bedrock")
+    tracer.llm_call(llm_metrics())
+    llm_spans = [s for s in client.spans if s.kwargs.get("name") == "llm"]
+    assert llm_spans[0].kwargs["metadata"]["provider"] == "Amazon Bedrock"
+    assert "provider" not in llm_spans[1].kwargs["metadata"]
+
+
+def test_provider_log_is_bounded() -> None:
+    from praxis_telefon.tracing.provider import ProviderLog
+
+    log = ProviderLog(limit=3)
+    for i in range(10):
+        log.note(FakeChunk(f"g{i}", "P"))
+    assert log.pop("g0") is None and log.pop("g9") == "P"

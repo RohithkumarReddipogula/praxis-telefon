@@ -17,6 +17,7 @@ from livekit.agents import AgentSession
 
 from praxis_telefon.config import Settings
 from praxis_telefon.tracing.masking import Masker, NameRegistry, otel_hook
+from praxis_telefon.tracing.provider import ProviderLog, install
 from praxis_telefon.tracing.recorder import CallTracer
 
 logger = logging.getLogger("praxis_telefon.tracing")
@@ -112,9 +113,11 @@ def _wire(session: AgentSession[Any], tracer: CallTracer) -> None:
     from livekit.agents.llm import ChatMessage
 
     # LiveKit's component-level metrics events (the session-level one is deprecated).
+    providers = ProviderLog()
+    _guard(lambda: install(session.llm, providers))  # notes which provider served a request
     llm_on = getattr(session.llm, "on", None)  # a realtime model has no such event
     if llm_on is not None:
-        llm_on("metrics_collected", lambda m: _guard(lambda: _llm_metrics(tracer, m)))
+        llm_on("metrics_collected", lambda m: _guard(lambda: _llm_metrics(tracer, m, providers)))
 
     @session.on("conversation_item_added")
     def _on_item(ev: ConversationItemAddedEvent) -> None:
@@ -140,9 +143,9 @@ def _wire(session: AgentSession[Any], tracer: CallTracer) -> None:
         _guard(run)
 
 
-def _llm_metrics(tracer: CallTracer, metrics: Any) -> None:
+def _llm_metrics(tracer: CallTracer, metrics: Any, providers: ProviderLog) -> None:
     if getattr(metrics, "type", "") == "llm_metrics":
-        tracer.llm_call(metrics)
+        tracer.llm_call(metrics, provider=providers.pop(getattr(metrics, "request_id", None)))
 
 
 def _guard(action: Any) -> None:

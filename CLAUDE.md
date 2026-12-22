@@ -190,6 +190,15 @@ Done and pushed:
   killed the shutdown before it ran), so the call's total length is not recorded. The export mask
   touches only text attributes (input, output, metadata): masking the cost JSON made Langfuse drop
   the cost (both bugs from the first real console call, regression tests in `tests/test_tracing.py`).
+- **Provider per LLM request** (`tracing/provider.py`, `metadata.provider` on the `llm` span): the agent
+  asks OpenRouter for `sort: latency` without naming a provider, and each provider has its own prompt
+  cache. Probes 2026-12-22 saw Amazon Bedrock, Claude Platform on AWS, Google, Anthropic and Azure;
+  a switch is a cache miss (~10x input cost; one console call had 0 cache reads on two calls 4 s
+  apart). OpenRouter names the provider only in the response body, so a pass-through tap on the
+  stream (`chat.completions.create`, the stream's `_iterator`; both private) notes it. It is the only
+  tracing code on the call path: chunks and errors pass unchanged, failures are swallowed, an
+  unknown shape is left alone. Open: pin the provider (`provider.order`), measure hit rate and
+  first speech first (LLM routing change, needs the user's OK).
 - The cloud agent has no tracing until the user adds the `LANGFUSE_*` keys and `TRACING_ENABLED`
   to `.env.demo` themselves (user 2026-12-22: do not touch `.env.demo` or deploy).
 

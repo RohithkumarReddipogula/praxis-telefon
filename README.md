@@ -86,6 +86,7 @@ Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it)
 
 - **Metadata only by default:** no transcript, prompt, reply or tool argument is sent. `TRACING_CAPTURE_CONTENT=true` adds the transcript, reply and tool arguments and results, and only after masking.
 - **Masking:** names the caller introduced as their own, dates of birth (digits or words) and long digit runs are masked before spans are created, and again on every span attribute at export. Limit: another person's name said inside a sentence is unknown to the masker, which is why content is off by default.
+- **Provider per LLM request:** each `llm` span records which OpenRouter provider served it, because every provider has its own prompt cache and a switch is a cache miss. A thin tap on the response stream reads it and passes every chunk on unchanged.
 - **Never breaks a call:** every tracing call is guarded, a failure switches tracing off for that call and logs only the exception class, and the flush at the end has a 5 s limit.
 - The credentials are `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` (see `.env.example`). Code: `src/praxis_telefon/tracing/`.
 

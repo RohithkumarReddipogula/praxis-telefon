@@ -133,7 +133,9 @@ class CallTracer:
 
         self._safely(run, "stt span")
 
-    def llm_call(self, metrics: Any, reply_text: str | None = None) -> None:
+    def llm_call(
+        self, metrics: Any, reply_text: str | None = None, provider: str | None = None
+    ) -> None:
         """One generation span per LLM request (LiveKit ``LLMMetrics``)."""
 
         def run() -> None:
@@ -150,11 +152,13 @@ class CallTracer:
                 "cache_creation_input_tokens": written,
                 "reasoning_tokens": int(getattr(metrics, "reasoning_tokens", 0)),
             }
-            meta = {
+            meta: dict[str, Any] = {
                 "latency_ms": _ms(metrics.duration),
                 "ttft_ms": _ms(metrics.ttft) if metrics.ttft >= 0 else None,
                 "cancelled": bool(metrics.cancelled),
             }
+            if provider:
+                meta["provider"] = provider  # who served it: each provider has its own cache
             span = self._root.start_observation(
                 name="llm",
                 as_type="generation",
