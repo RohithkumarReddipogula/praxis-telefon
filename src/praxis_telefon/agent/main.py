@@ -46,6 +46,7 @@ from praxis_telefon.db.schema import PRACTICE_TZ, connect
 from praxis_telefon.db.seed import seed
 from praxis_telefon.logging_privacy import install_pii_filter
 from praxis_telefon.safety.phrases import Language
+from praxis_telefon.tracing import attach_tracing
 
 logger = logging.getLogger("praxis_telefon.turns")
 
@@ -245,6 +246,7 @@ async def entrypoint(ctx: JobContext) -> None:
     session = build_session(settings)
     attach_turn_logger(session)
     attach_claim_check(session)
+    attach_tracing(session, ctx, settings)  # no-op unless TRACING_ENABLED; never raises
     ctx.add_shutdown_callback(service.close)
     # Console mode: stop mic/speaker before the job loop closes (Ctrl+C traceback).
     ctx.add_shutdown_callback(release_console_audio)

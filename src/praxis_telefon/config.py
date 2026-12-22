@@ -57,6 +57,10 @@ class Settings:
     demo_limits: DemoLimits = field(default_factory=DemoLimits)
     demo_usage_db: Path = Path("/tmp/praxis-demo-usage.db")
     seed_on_start: bool = False
+    # Langfuse tracing (tracing/). Off by default; no call text is sent unless
+    # TRACING_CAPTURE_CONTENT is on too. The LANGFUSE_* credentials are read by Langfuse itself.
+    tracing_enabled: bool = False
+    tracing_capture_content: bool = False
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> Settings:
@@ -149,6 +153,8 @@ class Settings:
             demo_limits=demo_limits,
             demo_usage_db=Path(get("DEMO_USAGE_DB", "/tmp/praxis-demo-usage.db")),
             seed_on_start=flag("SEED_ON_START"),
+            tracing_enabled=flag("TRACING_ENABLED"),
+            tracing_capture_content=flag("TRACING_CAPTURE_CONTENT"),
         )
 
 

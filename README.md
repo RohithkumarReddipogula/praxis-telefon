@@ -80,6 +80,15 @@ browser: small page + token endpoint (Node, Railway, Amsterdam), Cloudflare Turn
 - **FAQ retrieval** ([`faq-retrieval.md`](docs/experiments/faq-retrieval.md), [`faq-topic-choice.md`](docs/experiments/faq-topic-choice.md)): keyword retrieval missed its bar (82 to 92 % right, up to 28 % false) and was removed; letting the LLM pick the topic and code return the entry reached 100 % right on the second author's questions.
 - Decision rules were set before each measurement, and negative results are written up.
 
+## Tracing (optional)
+
+Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it). When it is on, each call is one trace, with the room SID as the call ID. Inside it: a span per caller turn of speech recognition, a generation per LLM request (model, input/output/cached tokens, cost) and a span per tool call. Every span has `latency_ms`.
+
+- **Metadata only by default:** no transcript, prompt, reply or tool argument is sent. `TRACING_CAPTURE_CONTENT=true` adds the transcript, reply and tool arguments and results, and only after masking.
+- **Masking:** names the caller introduced as their own, dates of birth (digits or words) and long digit runs are masked before spans are created, and again on every span attribute at export. Limit: another person's name said inside a sentence is unknown to the masker, which is why content is off by default.
+- **Never breaks a call:** every tracing call is guarded, a failure switches tracing off for that call and logs only the exception class, and the flush at the end has a 5 s limit.
+- The credentials are `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` (see `.env.example`). Code: `src/praxis_telefon/tracing/`.
+
 ## Run it yourself
 
 Copy `.env.example` to `.env` and fill it in, then:
@@ -100,6 +109,7 @@ cd web && npm ci && npm test                                # web page and token
 - English callers take two turns to switch, because their first line is not understood by the German recognition.
 - Turns without a tool get no filler; with reasoning `low` the model sometimes thinks long first (first speech p90 2.5 to 3.4 s).
 - The FAQ fact check knows only the FAQ's topics; a practice policy on another subject is not caught.
+- In Langfuse, speech recognition and LLM spans show the real duration only as `latency_ms` in the metadata: LiveKit reports them after they finish and Langfuse cannot backdate a span, so their native latency reads about 0. Tool spans have real start and end times.
 - Short utterances sometimes come back empty from speech recognition, which can trigger the two-strike handover.
 
 ## Links

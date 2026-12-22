@@ -53,6 +53,9 @@ uv run python -m praxis_telefon.agent.main dev              # LiveKit Cloud (nee
   - `barge_in.py` / `late_transcript.py` – Part C measurements in the turn log (time to
     quiet on barge-in; finals after the turn was committed, summary per call)
   - `main.py` – `build_llm`: OpenRouter with prompt caching and a per-call `session_id`
+- `src/praxis_telefon/tracing/` – optional Langfuse tracing (`TRACING_ENABLED`, default off):
+  `attach.py` wires a session (client, shutdown flush), `recorder.py` makes the spans,
+  `masking.py` masks names and dates of birth
 - `src/praxis_telefon/safety/` – deterministic emergency/suicide/human-request checks,
   two-strike handover, fixed messages
 - `src/praxis_telefon/tools/` – LLM-callable functions (typed, pure where possible);
@@ -169,6 +172,22 @@ Done and pushed:
 - **Tool word:** "book"/"Booking" in a German sentence is `meta:tool`.
 - After the fixes, 46 × 5: 229/230 ($0.165; the miss was a too-strict check, fixed);
   live suite 135/135 ($0.077).
+
+## Tracing (2026-12-22)
+
+- One Langfuse trace per call (trace id from the LiveKit room SID, never the room name: it holds
+  the caller's number); spans `stt` (per caller turn), `llm` (generation: tokens, cost) and
+  `tool:<name>`, each with `latency_ms`. Costs from `recorder.PRICES` (same numbers as
+  `eval/leak_report.py`; update both).
+- **No text leaves the process unless `TRACING_CAPTURE_CONTENT` is on** (user decision: patient
+  speech never goes to a third party by default). Prompts are never sent, even then. Names the
+  caller introduced and dates of birth are masked at creation and again in `mask_otel_spans`.
+- Rule: tracing may never change or break a call. Every entry point is guarded and logs only the
+  exception class; keep it that way (tests in `tests/test_tracing.py`).
+- Langfuse cannot backdate spans, so `stt`/`llm` spans carry the real duration as `latency_ms`
+  metadata (native latency ~0); tool spans have real times.
+- The cloud agent has no tracing until the user adds the `LANGFUSE_*` keys and `TRACING_ENABLED`
+  to `.env.demo` themselves (user 2026-12-22: do not touch `.env.demo` or deploy).
 
 ## Status (M5/M6, 2026-11-08)
 

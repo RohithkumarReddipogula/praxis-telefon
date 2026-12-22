@@ -1,0 +1,320 @@
+"""Langfuse tracing (offline): flag, masking, spans, and that a failure never breaks a call."""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from langfuse.types import OtelSpanIdentifier
+
+from praxis_telefon.config import Settings
+from praxis_telefon.tracing import attach as attach_mod
+from praxis_telefon.tracing.attach import attach_tracing, call_id_of
+from praxis_telefon.tracing.masking import MASK, Masker, NameRegistry, otel_hook
+from praxis_telefon.tracing.recorder import CallTracer, cost_details
+
+TRACE = "a" * 32
+NAME = "Erika Mustermann"
+
+
+class FakeSpan:
+    def __init__(self, kind: str, kwargs: dict[str, Any], log: list[FakeSpan]) -> None:
+        self.kind, self.kwargs, self.ended = kind, kwargs, False
+        self.updates: list[dict[str, Any]] = []
+        self.log = log
+        log.append(self)
+
+    def start_observation(self, **kwargs: Any) -> FakeSpan:
+        return FakeSpan("child", kwargs, self.log)
+
+    def update(self, **kwargs: Any) -> None:
+        self.updates.append(kwargs)
+
+    def end(self) -> None:
+        self.ended = True
+
+
+class FakeClient:
+    def __init__(self) -> None:
+        self.spans: list[FakeSpan] = []
+        self.flushed = False
+
+    def start_observation(self, **kwargs: Any) -> FakeSpan:
+        return FakeSpan("root", kwargs, self.spans)
+
+    def flush(self) -> None:
+        self.flushed = True
+
+
+class BrokenClient:
+    def start_observation(self, **kwargs: Any) -> Any:
+        raise RuntimeError("langfuse is down: secret detail")
+
+    def flush(self) -> None:
+        raise RuntimeError("down")
+
+
+def make(client: Any, *, capture: bool = False) -> tuple[CallTracer, Masker, NameRegistry]:
+    registry = NameRegistry()
+    masker = Masker(registry)
+    tracer = CallTracer(
+        client,
+        TRACE,
+        masker=masker,
+        registry=registry,
+        model="anthropic/claude-haiku-5.5",
+        capture_content=capture,
+        call_id="RM_test",
+    )
+    return tracer, masker, registry
+
+
+def llm_metrics(**over: Any) -> Any:
+    base: dict[str, Any] = {
+        "type": "llm_metrics",
+        "duration": 1.2,
+        "ttft": 0.8,
+        "cancelled": False,
+        "prompt_tokens": 1000,
+        "prompt_cached_tokens": 800,
+        "cache_creation_tokens": 0,
+        "completion_tokens": 40,
+        "reasoning_tokens": 5,
+        "metadata": SimpleNamespace(model_name="anthropic/claude-haiku-5.5"),
+    }
+    return SimpleNamespace(**{**base, **over})
+
+
+def settings(**over: Any) -> Settings:
+    base = {
+        "LLM_PROVIDER": "openrouter",
+        "LLM_API_KEY": "k",
+        "LLM_MODEL": "m",
+        "DEEPGRAM_API_KEY": "k",
+        "ELEVENLABS_API_KEY": "k",
+        "ELEVENLABS_VOICE_ID": "v",
+        **over,
+    }
+    return Settings.from_env(base)
+
+
+# --- flag ------------------------------------------------------------------------------
+
+
+def test_tracing_is_off_by_default_and_creates_no_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom() -> Any:
+        raise AssertionError("client must not be created when tracing is off")
+
+    monkeypatch.setattr(attach_mod, "get_client", boom)
+    s = settings()
+    assert s.tracing_enabled is False and s.tracing_capture_content is False
+    assert attach_tracing(object(), object(), s) is None
+
+
+def test_flags_are_read_from_the_environment() -> None:
+    s = settings(TRACING_ENABLED="true", TRACING_CAPTURE_CONTENT="1")
+    assert s.tracing_enabled and s.tracing_capture_content
+
+
+def test_missing_credentials_switch_tracing_off_without_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(attach_mod, "_client", None)
+    monkeypatch.setattr(attach_mod, "_client_failed", False)
+    monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
+    monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
+    ctx = SimpleNamespace(add_shutdown_callback=lambda cb: None)
+    assert attach_tracing(object(), ctx, settings(TRACING_ENABLED="true")) is None
+
+
+def test_call_id_is_the_room_sid_not_the_room_name() -> None:
+    ctx = SimpleNamespace(
+        job=SimpleNamespace(id="AJ_1", room=SimpleNamespace(sid="RM_abc", name="call-+4930")),
+    )
+    assert call_id_of(ctx) == "RM_abc"
+    assert call_id_of(object())  # no job: a random id, never an exception
+
+
+def test_trace_id_is_derived_from_the_call_id() -> None:
+    from langfuse import Langfuse
+
+    a = Langfuse.create_trace_id(seed="RM_abc")
+    assert a == Langfuse.create_trace_id(seed="RM_abc")
+    assert a != Langfuse.create_trace_id(seed="RM_other")
+    assert len(a) == 32
+
+
+# --- spans -----------------------------------------------------------------------------
+
+
+def test_trace_has_stt_llm_and_tool_spans_with_latency() -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.caller_turn("Hallo", {"transcription_delay": 0.25, "end_of_turn_delay": 0.4}, 0.9)
+    tracer.llm_call(llm_metrics())
+    tracer.tool_started("c1", "find_slots", "{}", 10.0)
+    tracer.tool_ended("c1", "done", "ok", 10.35)
+    tracer.finish(30.0)
+    root, stt, llm, tool = client.spans
+    assert root.kwargs["trace_context"] == {"trace_id": TRACE}
+    assert stt.kwargs["name"] == "stt" and stt.kwargs["metadata"]["latency_ms"] == 250.0
+    assert llm.kwargs["as_type"] == "generation"
+    assert llm.kwargs["metadata"]["latency_ms"] == 1200.0
+    assert llm.kwargs["usage_details"]["input"] == 1000
+    assert llm.kwargs["usage_details"]["output"] == 40
+    assert llm.kwargs["cost_details"]["total"] > 0
+    assert tool.kwargs["name"] == "tool:find_slots"
+    assert tool.updates[0]["metadata"]["latency_ms"] == 350.0
+    assert all(s.ended for s in client.spans)
+
+
+def test_cost_uses_cache_prices_and_unknown_model_has_none() -> None:
+    cost = cost_details("anthropic/claude-haiku-5.5", 1000, 800, 0, 40)
+    assert cost is not None
+    expected_in = (200 * 0.10 + 800 * 0.01) / 1e6
+    assert cost["input"] == pytest.approx(expected_in)
+    assert cost["output"] == pytest.approx(40 * 0.50 / 1e6)
+    assert cost_details("other/model", 1, 0, 0, 1) is None
+
+
+def test_no_text_is_sent_without_capture_content() -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.caller_turn(f"Hier ist {NAME}, geboren am 12.03.1980", {}, None)
+    tracer.llm_call(llm_metrics(), reply_text="Guten Tag Frau Mustermann")
+    tracer.tool_started("c1", "book", json.dumps({"patient_name": NAME}), 1.0)
+    tracer.tool_ended("c1", "done", f"Gebucht fuer {NAME}", 2.0)
+    tracer.finish(3.0)
+    blob = json.dumps([(s.kwargs, s.updates) for s in client.spans], default=str)
+    assert "Mustermann" not in blob and "1980" not in blob and "Guten Tag" not in blob
+    assert all(s.kwargs.get("input") is None for s in client.spans)
+
+
+def test_with_capture_content_names_and_birth_dates_are_masked() -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client, capture=True)
+    tracer.caller_turn(f"Hier ist {NAME}, geboren am 12.03.1980", {}, None)
+    tracer.llm_call(llm_metrics(), reply_text=f"Guten Tag, {NAME}.")
+    args = json.dumps({"patient_name": NAME, "date_of_birth": "1980-03-12", "slot_id": 4})
+    tracer.tool_started("c1", "book", args, 1.0)
+    tracer.tool_ended("c1", "done", f"Termin fuer {NAME} am 1980-03-12 gebucht", 2.0)
+    tracer.finish(3.0)
+    blob = json.dumps([(s.kwargs, s.updates) for s in client.spans], default=str)
+    assert "Mustermann" not in blob and "Erika" not in blob
+    assert "1980" not in blob and "12.03" not in blob
+    assert '\\"slot_id\\": 4' in blob  # non-personal arguments stay
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "geboren am 12.03.1980",
+        "mein Geburtsdatum ist der zwölfte März neunzehnhundertachtzig",
+        "born on March 12th, 1980",
+        "am 12. März 1980",
+        "1980-03-12",
+        "12/3/80",
+        "Rufnummer 030 23125 456",
+    ],
+)
+def test_dates_of_birth_and_numbers_are_masked(text: str) -> None:
+    out = Masker(NameRegistry()).text(text)
+    assert not any(ch.isdigit() for ch in out), out
+    assert "zwölfte" not in out and "neunzehnhundert" not in out
+
+
+def test_masker_falls_back_to_mask_when_it_fails() -> None:
+    class Exploding:
+        def __iter__(self) -> Any:
+            raise RuntimeError("boom")
+
+    class BadRegistry(NameRegistry):
+        def names(self, trace_id: str | None) -> frozenset[str]:
+            raise RuntimeError("boom")
+
+    assert Masker(BadRegistry()).value("Erika Mustermann") == MASK
+
+
+def test_names_are_forgotten_after_the_call() -> None:
+    client = FakeClient()
+    tracer, masker, registry = make(client, capture=True)
+    tracer.caller_turn(f"Hier ist {NAME}", {}, None)
+    assert "erika" in registry.names(TRACE)
+    tracer.finish(1.0)
+    assert not registry.names(TRACE)
+    assert masker.text("Erika") == "Erika"
+
+
+def test_export_hook_masks_string_attributes_and_survives_bad_spans() -> None:
+    registry = NameRegistry()
+    registry.learn(TRACE, [f"Hier ist {NAME}"])
+    hook = otel_hook(Masker(registry))
+    ident = OtelSpanIdentifier(TRACE, "1" * 16)
+    bad = OtelSpanIdentifier(TRACE, "2" * 16)
+
+    class Broken:
+        def items(self) -> Any:
+            raise RuntimeError("boom")
+
+        def __iter__(self) -> Any:
+            return iter(["langfuse.observation.input", "other"])
+
+    spans = {
+        ident: SimpleNamespace(
+            attributes={"langfuse.observation.output": "Hallo Erika, geboren am 12.03.1980"}
+        ),
+        bad: SimpleNamespace(attributes=Broken()),
+    }
+    result = hook(params=SimpleNamespace(spans=spans))
+    patch = result.span_patches[ident]
+    assert "Erika" not in patch.set_attributes["langfuse.observation.output"]
+    assert "1980" not in patch.set_attributes["langfuse.observation.output"]
+    assert result.span_patches[bad].set_attributes == {"masking.failed": True}
+    assert "langfuse.observation.input" in result.span_patches[bad].delete_attributes
+
+
+# --- failures never break a call -------------------------------------------------------
+
+
+def test_a_failing_client_never_raises_and_turns_tracing_off() -> None:
+    tracer, _, _ = make(BrokenClient())
+    assert tracer.enabled is False
+    tracer.caller_turn("Hallo", {}, None)
+    tracer.llm_call(llm_metrics())
+    tracer.tool_started("c", "find_slots", "{}", 0.0)
+    tracer.tool_ended("c", "done", None, 1.0)
+    tracer.finish(1.0)
+    tracer.flush()
+
+
+def test_a_failure_logs_the_exception_class_only(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="praxis_telefon.tracing"):
+        make(BrokenClient())
+    assert "RuntimeError" in caplog.text
+    assert "secret detail" not in caplog.text
+
+
+def test_malformed_events_do_not_raise() -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.llm_call(SimpleNamespace())  # no fields at all
+    tracer.tool_ended("never-started", "done", None, 1.0)
+    assert tracer.enabled is False  # the broken event switched it off, quietly
+
+
+def test_shutdown_flush_timeout_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import time
+
+    client = FakeClient()
+    client.flush = lambda: time.sleep(0.3)  # type: ignore[method-assign]
+    monkeypatch.setattr(attach_mod, "get_client", lambda: client)
+    monkeypatch.setattr(attach_mod, "FLUSH_TIMEOUT_S", 0.05)
+    callbacks: list[Any] = []
+    ctx = SimpleNamespace(add_shutdown_callback=callbacks.append, job=None)
+    session = SimpleNamespace(llm=None, on=lambda name: lambda fn: fn)
+    tracer = attach_tracing(session, ctx, settings(TRACING_ENABLED="true"))
+    assert tracer is not None
+    asyncio.run(callbacks[0]())  # must not raise
