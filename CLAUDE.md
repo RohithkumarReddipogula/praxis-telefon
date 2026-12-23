@@ -199,6 +199,11 @@ Done and pushed:
   tracing code on the call path: chunks and errors pass unchanged, failures are swallowed, an
   unknown shape is left alone. Open: pin the provider (`provider.order`), measure hit rate and
   first speech first (LLM routing change, needs the user's OK).
+- **Provider missing from `llm` spans after a dependency update?** The tap depends on the LLM object's
+  private `_client` attribute (presumably from the LiveKit plugin) and, in the `openai` library, on
+  `chat.completions.create` (public, replaced on the client instance) and the stream's private
+  `_iterator`: check whether any of these changed. It fails silently by design, so no error will
+  point you there.
 - The cloud agent has no tracing until the user adds the `LANGFUSE_*` keys and `TRACING_ENABLED`
   to `.env.demo` themselves (user 2026-12-22: do not touch `.env.demo` or deploy).
 
