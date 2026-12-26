@@ -21,16 +21,16 @@ This is a demo of a fictional practice (Hausarztpraxis Dr. Weber) with synthetic
 
 | Measure | Result | Source |
 |---|---|---|
-| Offline tests (Python) | 2,554, no keys or network needed | `uv run pytest` |
+| Offline tests (Python) | 2,674, no keys or network needed | `uv run pytest` |
 | Web tests (Node 24) | 69 | `cd web && npm test` |
-| Live LLM tests | 135 of 135 passed, about $0.08 per run | `tests/live/`, latest full run after the M4 fixes |
-| Scenario evaluation | 229 of 230 passed (99.6 %, 95 % interval 97.6 to 100 %), 46 scenarios x 5, $0.165 | `eval/harness`; the one miss was a check that was too strict, fixed since |
+| Live LLM tests | 135 of 135 passed, about $0.11 per run | `tests/live/`, run of 2026-12-26 |
+| Scenario evaluation | 240 of 240 passed (100 %, 95 % interval 98.4 to 100 %), 48 scenarios x 5, $0.219 | `eval/harness`, run of 2026-12-26 |
 | Baseline (before the privacy fixes) | 200 of 200, 40 scenarios x 5, $0.135 | same harness |
-| Unbacked claims, invented facts, wrong language | 0 of 230 each | same run |
-| Caller line to first speech | p50 0.99 s, p95 2.56 s | scenario run, text mode (LLM and tools, no STT or TTS) |
-| Caller line to the answer | p50 1.78 s, p95 3.63 s | same |
+| Unbacked claims, invented facts, wrong language | 0 of 240 each | same run |
+| Caller line to first speech | p50 1.03 s, p95 2.52 s | scenario run, text mode (LLM and tools, no STT or TTS) |
+| Caller line to the answer | p50 1.75 s, p95 3.57 s | same |
 | Barge-in: time until the agent is quiet | 0.40 s and 0.50 s | voice test, real interruptions |
-| Prompt cache | about 80 % of prompt tokens read from the cache | live run $0.14 to $0.055 |
+| Prompt cache | 78 % of prompt tokens read from the cache; when it was introduced, the cost of a live run fell from $0.14 to $0.055 | live run of 2026-12-26; cost comparison from M3 |
 
 Latency in text mode excludes speech recognition and synthesis. In real calls Deepgram's final transcript arrives about 0.13 s after the caller stops (synthetic A/B) and ElevenLabs delivers first audio in about 0.16 s (a single console measurement). Samples are small: five runs per scenario, one non-native speaker for the voice tests.
 
@@ -74,7 +74,7 @@ browser: small page + token endpoint (Node, Railway, Amsterdam), Cloudflare Turn
 
 ## Engineering highlights
 
-- **Evaluation harness** (`eval/harness/`, `eval/scenarios/`): 46 scripted YAML scenarios with rule-based callers, run in text mode, N = 5, four worker processes and a hard cost cap. Checks come from the database and the transcript: task success, right tools, unbacked claims, forbidden phrases, language per turn, read-back equals saved value. Wilson intervals per scenario, bootstrap intervals overall, and a paired `compare` that calls a change "helps" or "hurts" only when the interval excludes zero. Its review found the privacy and tool-word issues fixed in the same milestone.
+- **Evaluation harness** (`eval/harness/`, `eval/scenarios/`): 48 scripted YAML scenarios with rule-based callers, run in text mode, N = 5, four worker processes and a hard cost cap. Checks come from the database and the transcript: task success, right tools, unbacked claims, forbidden phrases, language per turn, read-back equals saved value. Wilson intervals per scenario, bootstrap intervals overall, and a paired `compare` that calls a change "helps" or "hurts" only when the interval excludes zero. Its review found the privacy and tool-word issues fixed in the same milestone.
 - **Experiment: reasoning leak** ([`reasoning-leak.md`](docs/experiments/reasoning-leak.md)): why does the agent speak its reasoning before tools? A 2x2 with five runs per arm. Reasoning `low` removed the leak (0 vs 27 leaked sentences, p = 0.008) for +58 ms LLM time to first token; a code-spoken "Einen Moment, bitte." brought first speech before tools from 2.1 s to 1.2 s (p50).
 - **Experiment: STT language** ([`stt-language.md`](docs/experiments/stt-language.md)): Deepgram `multi` was +8.8 points on 640 synthetic clips, but mislabeled and dropped digits on real accented German, so it was rejected; the stream stays German and switches to English on request.
 - **FAQ retrieval** ([`faq-retrieval.md`](docs/experiments/faq-retrieval.md), [`faq-topic-choice.md`](docs/experiments/faq-topic-choice.md)): keyword retrieval missed its bar (82 to 92 % right, up to 28 % false) and was removed; letting the LLM pick the topic and code return the entry reached 100 % right on the second author's questions.
