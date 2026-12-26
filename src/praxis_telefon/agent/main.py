@@ -6,6 +6,7 @@ Run with ``uv run python -m praxis_telefon.agent.main console`` (see README).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import uuid
@@ -34,6 +35,7 @@ from praxis_telefon.agent import demo
 from praxis_telefon.agent.barge_in import attach_barge_in
 from praxis_telefon.agent.claim_check import ClaimTracker
 from praxis_telefon.agent.console_audio import release_console_audio
+from praxis_telefon.agent.failure import CallFailure, guard_call, hang_up
 from praxis_telefon.agent.late_transcript import attach_late_transcript
 from praxis_telefon.agent.prompts import GREETING_DE
 from praxis_telefon.agent.receptionist import Receptionist
@@ -235,6 +237,15 @@ def attach_claim_check(session: AgentSession[Any]) -> None:
             logger.warning(json.dumps(record, separators=(",", ":")))
 
 
+def attach_failure_guard(ctx: Any, session: Any, tracer: Any = None) -> CallFailure:
+    """STT, LLM or TTS dead for good: recorded apology, hang up (agent/failure.py). The
+    session does not close with ERROR then, so the trace is told here."""
+    failure = guard_call(ctx, session)
+    if tracer is not None:
+        failure.add_callback(tracer.call_failed)
+    return failure
+
+
 def attach_handover_report(session: AgentSession[Any], agent: Receptionist) -> None:
     """Report a handover once the caller's turn that caused it is in the conversation."""
 
@@ -273,19 +284,23 @@ async def entrypoint(ctx: JobContext) -> None:
     # Part C measurements: time to quiet on barge-in; finals after the turn was committed.
     attach_barge_in(session)
     attach_late_transcript(session)
+    # STT, LLM or TTS dead for good: recorded apology, hang up. Before start: it can fail there.
+    failure = attach_failure_guard(ctx, session, tracer)
 
     await session.start(agent=agent, room=ctx.room, record=False)
     if settings.demo_mode:
-        await run_demo_call(ctx, session, settings)
-    else:
+        await run_demo_call(ctx, session, settings, failure)
+    elif not failure.fired:
         session.say(GREETING_DE, allow_interruptions=False)
 
 
-async def run_demo_call(ctx: JobContext, session: AgentSession[Any], settings: Settings) -> None:
+async def run_demo_call(
+    ctx: JobContext, session: AgentSession[Any], settings: Settings, failure: CallFailure
+) -> None:
     """Public demo (agent/demo.py): limits per channel (phone: per caller and day; browser:
     minutes per day and month), the demo greeting, and the call ended after its maximum. A
     refused call gets the busy signal for the web page, a fixed message and a hang-up (no
-    LLM); a voice (TTS) that fails for good does the same without speaking."""
+    LLM). A dead provider ends the call through ``failure`` (agent/failure.py)."""
     try:
         participant = await ctx.wait_for_participant()
     except RuntimeError:  # "room disconnected while waiting for participant": a visitor who
@@ -310,29 +325,32 @@ async def run_demo_call(ctx: JobContext, session: AgentSession[Any], settings: S
     }
     logger.info(json.dumps(record, separators=(",", ":")))  # keyed hash only, never the number
     if not decision.allowed:
-        await demo.tell_busy(ctx, session, decision.reason)
+        await demo.tell_busy(ctx, session, decision.reason, failure)
         return
 
-    demo.guard_tts(session, demo.busy_task(ctx, session, "tts_unavailable", speak=False))
     started = asyncio.get_running_loop().time()
 
     async def end_after_limit() -> None:
         warn, end = demo.call_schedule(decision.max_s, settings.demo_limits.warn_before_s)
         if warn is not None:
             await asyncio.sleep(warn)
-            session.say(demo.MESSAGES["warn"], allow_interruptions=False)
+            with contextlib.suppress(Exception):
+                session.say(demo.MESSAGES["warn"], allow_interruptions=False)
         await asyncio.sleep(end - (warn or 0))
-        await session.say(demo.MESSAGES["end"], allow_interruptions=False)
-        await ctx.delete_room()  # hangs up the phone call
+        with contextlib.suppress(Exception):
+            await session.say(demo.MESSAGES["end"], allow_interruptions=False)
+        await hang_up(ctx)  # hangs up the phone call, whatever could be said
 
     timer = asyncio.create_task(end_after_limit())
+    failure.add_callback(timer.cancel)  # no time warning over the apology
 
     async def on_end() -> None:
         timer.cancel()
         limiter.end(decision, asyncio.get_running_loop().time() - started)
 
     ctx.add_shutdown_callback(on_end)
-    session.say(demo.DEMO_GREETING, allow_interruptions=False)
+    if not failure.fired:
+        session.say(demo.DEMO_GREETING, allow_interruptions=False)
 
 
 if __name__ == "__main__":

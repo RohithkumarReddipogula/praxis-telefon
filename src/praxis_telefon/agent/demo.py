@@ -17,22 +17,20 @@ overrun the daily minutes.
 Browser calls (M5/M6 item 2, user decisions 2026-11-09) form their own channel: 20 minutes
 a day (so at most four calls of 5 minutes) and 60 minutes a month, counted only in minutes;
 the web page limits visitors itself. Phone and web do not use each other's limits. When a
-limit is reached, or the voice (TTS) fails, the agent first sets the participant attribute
-``demo_status=busy`` so the page can show "the demo is busy today", then tries to speak,
-then hangs up: it never fails silently.
+limit is reached, the agent first sets the participant attribute ``demo_status=busy`` so the
+page can show "the demo is busy today", then tries to speak, then hangs up. Provider
+failures are handled in agent/failure.py, in every mode.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import hashlib
 import hmac
-import json
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -244,46 +242,23 @@ MESSAGES = {
 # --- the busy signal ------------------------------------------------------------------------
 
 
-async def tell_busy(ctx: Any, session: Any, reason: str, *, speak: bool = True) -> None:
+async def tell_busy(ctx: Any, session: Any, reason: str, failure: Any = None) -> None:
     """Page signal first, then the spoken message, then hang up.
 
     The participant attribute ``demo_status=busy`` is what the web page shows as "the demo
     is busy today". It is set before anything is spoken because speaking (the TTS) may be
-    exactly what failed; a failing voice must not stop the signal or the hang-up.
+    exactly what failed; a failing voice must not stop the signal or the hang-up. If the
+    voice fails here, ``failure`` (agent/failure.py) plays its apology before the hang-up.
     """
     with contextlib.suppress(Exception):
         await ctx.room.local_participant.set_attributes(
             {"demo_status": "busy", "demo_reason": reason}
         )
-    if speak and reason in MESSAGES:
+    if reason in MESSAGES:
         with contextlib.suppress(Exception):
             await session.say(MESSAGES[reason], allow_interruptions=False)
+    if failure is not None and failure.fired:
+        await failure.wait()  # it hangs up itself
+        return
     with contextlib.suppress(Exception):
         await ctx.delete_room()
-
-
-def is_final_tts_error(error: Any) -> bool:
-    return getattr(error, "type", "") == "tts_error" and not getattr(error, "recoverable", True)
-
-
-def guard_tts(session: Any, on_failure: Callable[[], object]) -> None:
-    """Call ``on_failure`` once when the voice fails for good (a final TTS error; LiveKit
-    retries recoverable ones itself)."""
-    fired: list[bool] = []
-
-    def _on_error(ev: Any) -> None:
-        if is_final_tts_error(ev.error) and not fired:
-            fired.append(True)
-            logger.info(json.dumps({"event": "demo_tts_failed"}, separators=(",", ":")))
-            on_failure()
-
-    session.on("error", _on_error)
-
-
-def busy_task(ctx: Any, session: Any, reason: str, *, speak: bool) -> Callable[[], object]:
-    """A callback that starts ``tell_busy`` as a task (for event handlers)."""
-
-    def start() -> object:
-        return asyncio.get_running_loop().create_task(tell_busy(ctx, session, reason, speak=speak))
-
-    return start

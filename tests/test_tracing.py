@@ -14,7 +14,7 @@ from langfuse.types import OtelSpanIdentifier
 from livekit.agents import Agent, AgentSession, CloseEvent, CloseReason, ModelSettings, llm
 from livekit.plugins import openai
 
-from praxis_telefon.agent.main import attach_handover_report
+from praxis_telefon.agent.main import attach_failure_guard, attach_handover_report
 from praxis_telefon.agent.receptionist import Receptionist
 from praxis_telefon.agent.tool_service import ToolService
 from praxis_telefon.config import Settings
@@ -682,6 +682,7 @@ class TracedCall:
                     session, ctx, self.settings, achieved=lambda: self.service.achieved
                 )
                 assert tracer is not None
+                attach_failure_guard(ctx, session, tracer)  # after tracing, as in main
                 agent = Receptionist(self.service, on_handover=tracer.handover)
                 attach_handover_report(session, agent)
                 if start:
@@ -795,14 +796,15 @@ def test_a_session_that_never_started_is_an_error(
     assert call.outcome() == "error"
 
 
-@pytest.mark.parametrize(("demo_mode", "outcome"), [("true", "error"), ("false", "abandoned")])
-def test_a_dead_voice_ends_a_demo_call_in_error(
-    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, demo_mode: str, outcome: str
+@pytest.mark.parametrize("demo_mode", ["true", "false"])
+@pytest.mark.parametrize("kind", ["tts_error", "llm_error", "stt_error"])
+def test_a_dead_provider_still_ends_the_call_in_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, demo_mode: str, kind: str
 ) -> None:
-    """The demo hangs up on a final TTS error (demo.guard_tts) without an ERROR close;
-    elsewhere LiveKit retries and closes with ERROR itself if it gives up."""
+    """agent/failure.py marks the error recoverable and hangs up itself, so the session
+    never closes with ERROR; the outcome must say "error" all the same."""
     env = {"DEMO_MODE": demo_mode, "DEMO_HASH_KEY": "test-key-0123456789abcdef"}
     call = TracedCall(conn, monkeypatch, **env)
-    error = SimpleNamespace(error=SimpleNamespace(type="tts_error", recoverable=False))
+    error = SimpleNamespace(error=SimpleNamespace(type=kind, recoverable=False))
     call.run(events=(("error", error),))
-    assert call.outcome() == outcome
+    assert call.outcome() == "error"

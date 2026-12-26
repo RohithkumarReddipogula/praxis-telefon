@@ -45,6 +45,9 @@ uv run python -m praxis_telefon.agent.main dev              # LiveKit Cloud (nee
   - `receptionist.py` – `llm_node`: safety screening, then the LLM through the sentence filter
   - `claim_gate.py` / `claim_check.py` / `speech_filters.py` – checks every sentence before
     it is spoken (claims, meta talk, new-or-existing question, self-computed weekdays)
+  - `failure.py` – STT/LLM/TTS dead after retries: recorded apology (`audio/apology.pcm`,
+    `record_apology.py`), then hang up; marks the error recoverable on purpose, recheck on
+    every livekit-agents upgrade (`tests/test_call_failure.py`)
   - `tool_filler.py` – code-spoken "Einen Moment, bitte." when a reply calls a tool silently
   - `call_language.py` – the call's language from the STT finals (2-final rule, explicit
     requests); the LLM, filters and fixed messages follow it

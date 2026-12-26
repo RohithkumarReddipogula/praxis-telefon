@@ -16,7 +16,6 @@ from typing import Any
 
 from livekit.agents import AgentSession
 
-from praxis_telefon.agent.demo import is_final_tts_error
 from praxis_telefon.config import Settings
 from praxis_telefon.tracing.masking import Masker, NameRegistry, otel_hook
 from praxis_telefon.tracing.provider import ProviderLog, install
@@ -101,7 +100,7 @@ def attach_tracing(
         )
         if not tracer.enabled:
             return None
-        _wire(session, tracer, achieved, demo_mode=settings.demo_mode)
+        _wire(session, tracer, achieved)
 
         async def shutdown(*_: Any) -> None:
             # LiveKit closes the session before this runs. If no "close" event came, the
@@ -124,14 +123,11 @@ def _wire(
     session: AgentSession[Any],
     tracer: CallTracer,
     achieved: Callable[[], Set[str]],
-    *,
-    demo_mode: bool,
 ) -> None:
     from livekit.agents import (
         CloseEvent,
         CloseReason,
         ConversationItemAddedEvent,
-        ErrorEvent,
         ToolExecutionUpdatedEvent,
     )
     from livekit.agents.llm import ChatMessage
@@ -139,15 +135,6 @@ def _wire(
     @session.on("close")
     def _on_close(ev: CloseEvent) -> None:
         _guard(lambda: tracer.record_outcome(achieved, failed=ev.reason == CloseReason.ERROR))
-
-    @session.on("error")
-    def _on_error(ev: ErrorEvent) -> None:
-        def run() -> None:
-            # The demo hangs up on a dead voice (demo.guard_tts), without an ERROR close.
-            if demo_mode and is_final_tts_error(ev.error):
-                tracer.call_failed()
-
-        _guard(run)
 
     # LiveKit's component-level metrics events (the session-level one is deprecated).
     providers = ProviderLog()

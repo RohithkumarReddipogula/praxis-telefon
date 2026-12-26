@@ -18,11 +18,9 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
-from livekit.agents import AgentSession
-from livekit.agents.tts import TTSError
-from livekit.agents.voice.events import ErrorEvent
 
 from praxis_telefon.agent import demo
+from praxis_telefon.agent.failure import guard_call
 from praxis_telefon.config import ConfigError, Settings
 from praxis_telefon.db.schema import PRACTICE_TZ
 from tests.test_agent_options import ENV
@@ -292,42 +290,6 @@ def test_a_failing_voice_never_stops_the_signal_or_the_hang_up() -> None:
     assert "say" in room.log  # it tried to speak; the failure changed nothing else
 
 
-def test_busy_without_speaking_for_a_tts_failure() -> None:
-    room = FakeRoom()
-    ctx, session = FakeCtx(room), FakeSession(room.log)
-    asyncio.run(demo.tell_busy(ctx, session, "tts_unavailable", speak=False))
-    assert room.log == ["attributes", "delete_room"] and session.said == []
-    assert room.attributes["demo_reason"] == "tts_unavailable"
-
-
-# --- a failing voice is noticed ---------------------------------------------------------
-
-
-def _error(recoverable: bool, kind: str = "tts_error") -> ErrorEvent:
-    if kind == "tts_error":
-        error: Any = TTSError(
-            timestamp=0.0, label="elevenlabs", error=Exception("quota"), recoverable=recoverable
-        )
-    else:
-        error = type("E", (), {"type": kind, "recoverable": recoverable})()
-    return ErrorEvent(error=error, source=None)
-
-
-def test_a_final_tts_error_triggers_the_busy_path_once() -> None:
-    async def scenario() -> list[int]:
-        session: AgentSession[None] = AgentSession(loop=asyncio.get_running_loop())
-        hits: list[int] = []
-        demo.guard_tts(session, lambda: hits.append(1))
-        session.emit("error", _error(recoverable=True))  # LiveKit retries these
-        session.emit("error", _error(recoverable=False, kind="llm_error"))
-        assert hits == []
-        session.emit("error", _error(recoverable=False))
-        session.emit("error", _error(recoverable=False))
-        return hits
-
-    assert asyncio.run(scenario()) == [1]
-
-
 # --- the whole demo call, with fakes ----------------------------------------------------
 
 
@@ -382,7 +344,8 @@ def _run_call(tmp_path: Path, attributes: dict[str, str], **env: str) -> tuple[A
     ctx, session = FakeJob(room, attributes), FakeCallSession(room.log)
 
     async def go() -> None:
-        await run_demo_call(cast(Any, ctx), cast(Any, session), settings)
+        failure = guard_call(ctx, session)
+        await run_demo_call(cast(Any, ctx), cast(Any, session), settings, failure)
         for fn in ctx.shutdown:  # the call ends: timers cancelled, usage recorded
             await fn()
 
@@ -423,27 +386,6 @@ def test_a_browser_call_over_the_monthly_cap_gets_the_busy_signal(tmp_path: Path
     assert session.said == [demo.MESSAGES["web_monthly_minutes"]] and ctx.deleted
 
 
-def test_a_final_tts_error_during_a_call_ends_it_with_the_busy_signal(tmp_path: Path) -> None:
-    from praxis_telefon.agent.main import run_demo_call
-
-    settings = Settings.from_env(
-        {**ENV, "DEMO_MODE": "1", "DEMO_HASH_KEY": KEY, "DEMO_USAGE_DB": str(tmp_path / "u.db")}
-    )
-    room = FakeRoom()
-    ctx, session = FakeJob(room, {"channel": "web"}), FakeCallSession(room.log)
-
-    async def go() -> None:
-        await run_demo_call(cast(Any, ctx), cast(Any, session), settings)
-        session.handlers["error"](_error(recoverable=False))
-        await asyncio.sleep(0.05)  # the busy path runs as a task
-        for fn in ctx.shutdown:
-            await fn()
-
-    asyncio.run(go())
-    assert room.attributes == {"demo_status": "busy", "demo_reason": "tts_unavailable"}
-    assert ctx.deleted
-
-
 # --- a visitor who leaves before joining -------------------------------------------------
 
 
@@ -468,7 +410,7 @@ def test_a_participant_who_leaves_before_joining_ends_the_job_quietly(
     room = FakeRoom()
     ctx, session = LeavesEarly(room, {}), FakeCallSession(room.log)
     with caplog.at_level(logging.INFO, logger="praxis_telefon.turns"):
-        asyncio.run(run_demo_call(cast(Any, ctx), cast(Any, session), settings))
+        asyncio.run(run_demo_call(cast(Any, ctx), cast(Any, session), settings, cast(Any, None)))
     records = [json.loads(r.getMessage()) for r in caplog.records]
     assert records == [{"event": "demo_no_participant"}]
     assert room.log == [] and not ctx.deleted  # nothing said, set or deleted
@@ -492,6 +434,9 @@ def test_other_errors_while_waiting_are_not_swallowed(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="a real bug"):
         asyncio.run(
             run_demo_call(
-                cast(Any, Broken(room, {})), cast(Any, FakeCallSession(room.log)), settings
+                cast(Any, Broken(room, {})),
+                cast(Any, FakeCallSession(room.log)),
+                settings,
+                cast(Any, None),
             )
         )
