@@ -177,7 +177,8 @@ Done and pushed:
 
 - One Langfuse trace per call (trace id from the LiveKit room SID, never the room name: it holds
   the caller's number); spans `stt` (per caller turn), `llm` (generation: tokens, cost) and
-  `tool:<name>`, each with `latency_ms`. Costs from `recorder.PRICES` (same numbers as
+  `tool:<name>`, each with `latency_ms`. The trace is named `praxis-telefon` (`recorder.TRACE_NAME`,
+  set on every span through `_observe`; without it a call was named after one of its spans). Costs from `recorder.PRICES` (same numbers as
   `eval/leak_report.py`; update both).
 - **No text leaves the process unless `TRACING_CAPTURE_CONTENT` is on** (user decision: patient
   speech never goes to a third party by default). Prompts are never sent, even then. Names the

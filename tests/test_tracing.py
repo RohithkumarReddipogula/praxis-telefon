@@ -482,3 +482,33 @@ def test_provider_log_is_bounded() -> None:
     for i in range(10):
         log.note(FakeChunk(f"g{i}", "P"))
     assert log.pop("g0") is None and log.pop("g9") == "P"
+
+
+def test_every_span_sets_the_same_trace_name_and_keeps_its_own_name() -> None:
+    """Bug: no trace name was set, so each span gave the trace its own span name and a call
+    showed up as "call", "llm" or "stt", depending on which observation was read first."""
+    from langfuse import Langfuse
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()  # the real SDK, nothing leaves the process
+    client = Langfuse(
+        public_key="pk-lf-trace-name-test",
+        secret_key="sk-lf-test",
+        base_url="http://localhost:9",
+        span_exporter=exporter,
+        tracer_provider=TracerProvider(),
+    )
+    tracer, _, _ = make(client)
+    tracer.caller_turn("Hallo", {}, None)
+    tracer.llm_call(llm_metrics())
+    tracer.tool_started("c1", "find_slots", "{}", 1.0)
+    tracer.tool_ended("c1", "done", "ok", 2.0)
+    tracer.finish()
+    client.flush()
+
+    spans = exporter.get_finished_spans()
+    assert sorted(s.name for s in spans) == ["call", "llm", "stt", "tool:find_slots"]
+    names = {s.name: (s.attributes or {}).get("langfuse.trace.name") for s in spans}
+    assert names == dict.fromkeys(names, "praxis-telefon")
+    client.shutdown()

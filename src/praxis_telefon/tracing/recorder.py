@@ -21,6 +21,10 @@ from praxis_telefon.tracing.masking import Masker, NameRegistry
 
 logger = logging.getLogger("praxis_telefon.tracing")
 
+# The trace's name. Without it Langfuse takes a span's own name, so a call showed up as
+# "call", "llm" or "stt".
+TRACE_NAME = "praxis-telefon"
+
 # USD per million tokens: (input, cache read, cache write, output). Same source as
 # eval/leak_report.PRICES (OpenRouter listing, 2026-11-06); src does not import eval.
 # An unknown model gets no cost from us; Langfuse may infer one from its own price list.
@@ -88,8 +92,17 @@ class CallTracer:
             self._enabled = False
             logger.warning("tracing off for this call: %s failed (%s)", what, type(exc).__name__)
 
+    def _observe(self, parent: Any, **kwargs: Any) -> Any:
+        """Start a span under ``parent`` (the client or the root span), with the trace name.
+        Every span needs it: Langfuse reads trace attributes from each observation."""
+        from langfuse import propagate_attributes  # only imported when tracing is on
+
+        with propagate_attributes(trace_name=TRACE_NAME):
+            return parent.start_observation(**kwargs)
+
     def _start(self, call_id: str) -> None:
-        self._root = self._client.start_observation(
+        self._root = self._observe(
+            self._client,
             trace_context={"trace_id": self._trace_id},
             name="call",
             as_type="span",
@@ -123,7 +136,8 @@ class CallTracer:
                 ),
                 "confidence": confidence,
             }
-            span = self._root.start_observation(
+            span = self._observe(
+                self._root,
                 name="stt",
                 as_type="span",
                 metadata=meta,
@@ -159,7 +173,8 @@ class CallTracer:
             }
             if provider:
                 meta["provider"] = provider  # who served it: each provider has its own cache
-            span = self._root.start_observation(
+            span = self._observe(
+                self._root,
                 name="llm",
                 as_type="generation",
                 model=model,
@@ -177,8 +192,12 @@ class CallTracer:
             masked_args = (
                 self._masker.json_text(arguments, self._trace_id) if self._capture else None
             )
-            span = self._root.start_observation(
-                name=f"tool:{name}", as_type="tool", input=masked_args, metadata={"tool": name}
+            span = self._observe(
+                self._root,
+                name=f"tool:{name}",
+                as_type="tool",
+                input=masked_args,
+                metadata={"tool": name},
             )
             self._tools[call_id] = (span, now)
 
