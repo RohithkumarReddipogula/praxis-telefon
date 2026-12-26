@@ -82,9 +82,11 @@ browser: small page + token endpoint (Node, Railway, Amsterdam), Cloudflare Turn
 
 ## Tracing (optional)
 
-Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it). When it is on, each call is one trace, with the room SID as the call ID. Inside it: a span per caller turn of speech recognition, a generation per LLM request (model, input/output/cached tokens, cost) and a span per tool call. Every span has `latency_ms`.
+Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it). When it is on, each call is one trace, with the room SID as the call ID. Inside it: a span per caller turn of speech recognition, a generation per LLM request (model, input/output/cached tokens, cost), a span per tool call, a `handover` span when the call is handed over and an `outcome` span at the end. The speech, LLM and tool spans have `latency_ms`.
 
-- **Metadata only by default:** no transcript, prompt, reply or tool argument is sent. `TRACING_CAPTURE_CONTENT=true` adds the transcript, reply and tool arguments and results, and only after masking.
+- **Handover:** the `handover` span carries only a `reason`: `crisis`, `human_request` or `handover_strikes`. Emergency and suicide phrases are deliberately recorded as the same coarse `crisis`, to keep health data out of a third-party processor: the trace does not say which of the two it was.
+- **Outcome:** the `outcome` span carries only one label for the whole call. The first that applies wins: `error`, `handover`, `booked` (booked or moved, and not cancelled again), `cancelled`, `message_taken`, `info_given` (an FAQ answer or bookings looked up) or `abandoned` (everything else, including slots offered but not booked).
+- **Metadata only by default:** no transcript, prompt, reply or tool argument is sent. `TRACING_CAPTURE_CONTENT=true` adds the transcript, reply and tool arguments and results, and only after masking. Masking does not remove health information, so with content on, what the caller said about their health reaches Langfuse.
 - **Masking:** names the caller introduced as their own, dates of birth (digits or words) and long digit runs are masked before spans are created, and again on every span attribute at export. Limit: another person's name said inside a sentence is unknown to the masker, which is why content is off by default.
 - **Provider per LLM request:** each `llm` span records which OpenRouter provider served it, because every provider has its own prompt cache and a switch is a cache miss. A thin tap on the response stream reads it and passes every chunk on unchanged.
 - **Never breaks a call:** every tracing call is guarded, a failure switches tracing off for that call and logs only the exception class, and the flush at the end has a 5 s limit.
@@ -117,3 +119,4 @@ cd web && npm ci && npm test                                # web page and token
 
 - GitHub: https://github.com/RohithkumarReddipogula/praxis-telefon
 - Portfolio: https://rohithkumarreddipogula.github.io
+- Operations layer for this agent: [agent-ops-console](https://github.com/RohithkumarReddipogula/agent-ops-console) ([live demo](https://agent-ops-console-production.up.railway.app))
