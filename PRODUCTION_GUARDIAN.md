@@ -73,9 +73,10 @@ the system of record, not by a model judging a model.
 | Incomplete runs | counted as failures, never discarded |
 | Regression tests in CI | **2,674** |
 
-Two features were deleted because the numbers did not support them: a
-retrieval step wrong in up to 28% of cases, and a multilingual STT model that
-scored 8.8 points higher on its benchmark but worse on accented German.
+Two approaches were dropped on the evidence. A keyword retrieval step, wrong in
+up to 28% of cases, was deleted. A multilingual STT model scored 8.8 points
+higher on synthetic audio but failed on accented German in voice tests; it was
+rejected as the default and remains available as an opt-in.
 
 **Live**, in production. Every call records one outcome:
 
@@ -105,7 +106,9 @@ not read as 100%.
 
 ## What the tracing caught
 
-Four real faults, each fixed with a failing test written first.
+Four real faults. Three are fixed, each with a regression test. The third,
+provider switching, is found and instrumented but not fixed: pinning the provider
+is still open.
 
 **1. A privacy rule corrupting cost values.** The export-time masker matched
 any run of eight or more digits, intending phone numbers. It also matched the
