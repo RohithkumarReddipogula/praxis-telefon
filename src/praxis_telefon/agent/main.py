@@ -255,7 +255,8 @@ async def entrypoint(ctx: JobContext) -> None:
     session = build_session(settings)
     attach_turn_logger(session)
     attach_claim_check(session)
-    tracer = attach_tracing(session, ctx, settings)  # no-op unless TRACING_ENABLED; never raises
+    # no-op unless TRACING_ENABLED; never raises
+    tracer = attach_tracing(session, ctx, settings, achieved=lambda: service.achieved)
     ctx.add_shutdown_callback(service.close)
     # Console mode: stop mic/speaker before the job loop closes (Ctrl+C traceback).
     ctx.add_shutdown_callback(release_console_audio)

@@ -22,6 +22,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from typing import Literal
 
 from praxis_telefon import faq
 from praxis_telefon.agent import caller_identity
@@ -43,6 +44,9 @@ from praxis_telefon.tools.validation import clean_name
 logger = logging.getLogger("praxis_telefon.tools")
 
 Clock = Callable[[], datetime]
+
+# What the call's successful tool calls achieved (for the trace's outcome span).
+Achievement = Literal["booked", "message_taken", "info_given"]
 
 
 @dataclass
@@ -84,6 +88,18 @@ class ToolService:
         self.guards = CallGuards()
         # Set by the agent: False once the call is in emergency or message-only mode.
         self.booking_allowed: Callable[[], bool] = lambda: True
+        self._booked_ids: set[int] = set()  # booked or moved in this call, not cancelled
+        self._message_taken = False
+        self._informed = False
+
+    @property
+    def achieved(self) -> frozenset[Achievement]:
+        facts: tuple[tuple[Achievement, bool], ...] = (
+            ("booked", bool(self._booked_ids)),
+            ("message_taken", self._message_taken),
+            ("info_given", self._informed),
+        )
+        return frozenset(name for name, done in facts if done)
 
     def now(self) -> datetime:
         return self._clock()
@@ -158,6 +174,7 @@ class ToolService:
                 date_of_birth=_parse_date(date_of_birth, InvalidDateOfBirth),
             )
             self.guards.verified_booking_ids.add(result.booking_id)
+            self._booked_ids.add(result.booking_id)
             prefix = "Bereits gebucht" if result.already_booked else "Gebucht"
             return f"{prefix}: booking_id={result.booking_id}, {result.slot.spoken}."
 
@@ -183,6 +200,7 @@ class ToolService:
                     "Verrate nicht, ob die Person Patient der Praxis ist."
                 )
             self.guards.verified_booking_ids.update(b.booking_id for b in bookings)
+            self._informed = True
             lines = [f"booking_id={b.booking_id}: {b.slot.spoken}" for b in bookings]
             return "Gefundene Termine:\n" + "\n".join(lines)
 
@@ -196,6 +214,7 @@ class ToolService:
             result = scheduling.move(
                 self._conn, now=self._clock(), booking_id=booking_id, new_slot_id=new_slot_id
             )
+            self._booked_ids.add(result.booking_id)
             if result.already_booked:
                 return f"Der Termin liegt bereits auf {result.slot.spoken}."
             return f"Verschoben: booking_id={result.booking_id}, neu {result.slot.spoken}."
@@ -206,6 +225,8 @@ class ToolService:
             if booking_id not in self.guards.verified_booking_ids:
                 raise BookingNotVerified()
             result = scheduling.cancel(self._conn, now=self._clock(), booking_id=booking_id)
+            self._booked_ids.discard(booking_id)
+            self._informed = True
             if result.already_cancelled:
                 return f"Dieser Termin war bereits abgesagt ({result.slot.spoken})."
             return f"Abgesagt: {result.slot.spoken}."
@@ -222,6 +243,7 @@ class ToolService:
                     "und biete an, eine Nachricht für das Praxisteam aufzunehmen. Erfinde "
                     "nichts."
                 )
+            self._informed = True
             return (
                 "Auskunft der Praxis (nur diese Angaben verwenden, nichts ergänzen): "
                 + faq.answer_text(topic, language)
@@ -281,6 +303,7 @@ class ToolService:
                 reason_category=reason_category,
             )
             self.guards.saved_messages[key] = (result.message_id, [reason_category])
+            self._message_taken = True
             return (
                 f"Nachricht für das Praxisteam gespeichert (Anliegen: {result.category_label})."
                 + read_back

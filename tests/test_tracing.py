@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from collections.abc import Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from langfuse.types import OtelSpanIdentifier
-from livekit.agents import Agent, AgentSession, ModelSettings, llm
+from livekit.agents import Agent, AgentSession, CloseEvent, CloseReason, ModelSettings, llm
 from livekit.plugins import openai
 
 from praxis_telefon.agent.main import attach_handover_report
@@ -18,6 +19,7 @@ from praxis_telefon.agent.receptionist import Receptionist
 from praxis_telefon.agent.tool_service import ToolService
 from praxis_telefon.config import Settings
 from praxis_telefon.safety.messages import FIXED_MESSAGES
+from praxis_telefon.tools.errors import SlotNotOffered
 from praxis_telefon.tracing import attach as attach_mod
 from praxis_telefon.tracing.attach import attach_tracing, call_id_of
 from praxis_telefon.tracing.masking import MASK, Masker, NameRegistry, otel_hook
@@ -645,3 +647,150 @@ def test_a_failing_tracer_leaves_the_handover_message_alone(
     replies = call.run("Ich habe starke Brustschmerzen.")
     assert replies == [FIXED_MESSAGES[("emergency", "de")]]
     assert call.tracer.enabled is False
+
+
+# --- how the call ended ----------------------------------------------------------------
+
+
+class TracedCall:
+    """A real text-mode AgentSession wired by ``attach_tracing``, as in the entrypoint; the
+    tools are called directly, Langfuse is a fake and the LLM is never called."""
+
+    def __init__(self, conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, **env: str):
+        async def node(*_: Any) -> Any:
+            yield "Gern."
+
+        monkeypatch.setattr(Agent.default, "llm_node", node)
+        self.client = FakeClient()
+        monkeypatch.setattr(attach_mod, "get_client", lambda: self.client)
+        self.settings = settings(TRACING_ENABLED="true", TRACING_CAPTURE_CONTENT="true", **env)
+        self.service = ToolService(conn, lambda: NOW)
+
+    def run(
+        self,
+        *lines: str,
+        tools: Callable[[ToolService], None] = lambda service: None,
+        events: tuple[tuple[Literal["close", "error"], Any], ...] = (),
+        start: bool = True,
+    ) -> None:
+        callbacks: list[Any] = []
+        ctx = SimpleNamespace(add_shutdown_callback=callbacks.append, job=None)
+
+        async def go() -> None:
+            async with inference_llm() as model, AgentSession[None](llm=model) as session:
+                tracer = attach_tracing(
+                    session, ctx, self.settings, achieved=lambda: self.service.achieved
+                )
+                assert tracer is not None
+                agent = Receptionist(self.service, on_handover=tracer.handover)
+                attach_handover_report(session, agent)
+                if start:
+                    await session.start(agent)
+                    for line in lines:
+                        await session.run(user_input=line)
+                    tools(self.service)
+                    for name, event in events:
+                        session.emit(name, event)
+            for callback in callbacks:  # LiveKit runs these after the session is closed
+                await callback()
+
+        asyncio.run(go())
+
+    def outcome(self) -> str:
+        """The single outcome span's only field."""
+        (span,) = [s for s in self.client.spans if s.kwargs.get("name") == "outcome"]
+        assert set(span.kwargs) == {"name", "as_type", "metadata"}  # no text, ever
+        assert set(span.kwargs["metadata"]) == {"outcome"}
+        assert span.ended and span is self.client.spans[-1]  # its own span, at the end
+        return str(span.kwargs["metadata"]["outcome"])
+
+
+def offered_slot(service: ToolService) -> int:
+    found = service.find_slots("so bald wie möglich", "any", None)
+    return int(found.split("slot_id=")[1].split(":")[0])
+
+
+def book(service: ToolService) -> int:
+    result = service.book(offered_slot(service), NAME, "1980-03-12")
+    return int(result.split("booking_id=")[1].split(",")[0])
+
+
+def message(service: ToolService) -> None:
+    service.take_message(NAME, "030 23125 456", "callback")
+
+
+def book_and_message(service: ToolService) -> None:
+    message(service)
+    book(service)
+
+
+def book_and_cancel(service: ToolService) -> None:
+    service.cancel(book(service))
+
+
+def failed_book(service: ToolService) -> None:
+    with pytest.raises(SlotNotOffered):
+        service.book(999_999, NAME, "1980-03-12")
+
+
+@pytest.mark.parametrize(
+    ("tools", "outcome"),
+    [
+        (book, "booked"),
+        (book_and_message, "booked"),
+        (message, "message_taken"),
+        (lambda s: s.practice_info("parking", "de"), "info_given"),
+        (book_and_cancel, "info_given"),  # nothing left booked
+        (lambda s: s.practice_info("other", "de"), "abandoned"),  # "I don't know"
+        (offered_slot, "abandoned"),  # heard the slots, hung up
+        (failed_book, "abandoned"),
+        (lambda s: None, "abandoned"),
+    ],
+)
+def test_outcome_follows_what_the_tools_did(
+    conn: sqlite3.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+    tools: Callable[[ToolService], None],
+    outcome: str,
+) -> None:
+    call = TracedCall(conn, monkeypatch)
+    call.run(f"Hier ist {NAME}.", tools=tools)
+    assert call.outcome() == outcome
+
+
+def test_a_handover_outranks_the_message_taken_after_it(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = TracedCall(conn, monkeypatch)
+    call.run("Ich möchte mit einem Menschen sprechen.", tools=message)
+    assert call.outcome() == "handover"
+
+
+def test_a_session_closed_by_an_error_is_an_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = TracedCall(conn, monkeypatch)
+    closed = CloseEvent(reason=CloseReason.ERROR)
+    call.run(tools=message, events=(("close", closed),))
+    assert call.outcome() == "error"
+
+
+def test_a_session_that_never_started_is_an_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = TracedCall(conn, monkeypatch)
+    call.run(start=False)
+    assert call.outcome() == "error"
+
+
+@pytest.mark.parametrize(("demo_mode", "outcome"), [("true", "error"), ("false", "abandoned")])
+def test_a_dead_voice_ends_a_demo_call_in_error(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, demo_mode: str, outcome: str
+) -> None:
+    """The demo hangs up on a final TTS error (demo.guard_tts) without an ERROR close;
+    elsewhere LiveKit retries and closes with ERROR itself if it gives up."""
+    env = {"DEMO_MODE": demo_mode, "DEMO_HASH_KEY": "test-key-0123456789abcdef"}
+    call = TracedCall(conn, monkeypatch, **env)
+    error = SimpleNamespace(error=SimpleNamespace(type="tts_error", recoverable=False))
+    call.run(events=(("error", error),))
+    assert call.outcome() == outcome

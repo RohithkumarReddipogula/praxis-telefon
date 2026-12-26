@@ -187,6 +187,12 @@ Done and pushed:
   suicide together, user decision 2026-12-26), `human_request` or `handover_strikes`. Reported from the
   committed conversation (`Receptionist.report_handovers`), never from `llm_node`, whose preemptive runs
   may be discarded. A repeated crisis phrase is marked again.
+- **Outcome** of each call: an `outcome` span at the end whose only metadata is `outcome`; the first that
+  applies wins: `error` (session closed with ERROR, never closed, or a final TTS error in demo mode),
+  `handover`, `booked` (booked or moved, not cancelled again), `message_taken`, `info_given` (FAQ answer,
+  bookings looked up, or a cancellation: no label of its own), `abandoned` (slots offered but nothing
+  booked counts here). The tool facts come from `ToolService.achieved`. Sent on the session's `close`
+  event, with the shutdown callback as fallback.
 - Rule: tracing may never change or break a call. Every entry point is guarded and logs only the
   exception class; keep it that way (tests in `tests/test_tracing.py`).
 - Langfuse cannot backdate spans, so `stt`/`llm` spans carry the real duration as `latency_ms`

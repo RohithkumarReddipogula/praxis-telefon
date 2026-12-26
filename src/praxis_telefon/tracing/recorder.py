@@ -14,8 +14,8 @@ span, so those spans are created at that moment and carry their real duration as
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping
-from typing import Any
+from collections.abc import Callable, Mapping, Set
+from typing import Any, Literal
 
 from praxis_telefon.tracing.masking import Masker, NameRegistry
 
@@ -24,6 +24,9 @@ logger = logging.getLogger("praxis_telefon.tracing")
 # The trace's name. Without it Langfuse takes a span's own name, so a call showed up as
 # "call", "llm" or "stt".
 TRACE_NAME = "praxis-telefon"
+
+# How a call ended, the only field of its "outcome" span.
+Outcome = Literal["booked", "message_taken", "info_given", "handover", "abandoned", "error"]
 
 # USD per million tokens: (input, cache read, cache write, output). Same source as
 # eval/leak_report.PRICES (OpenRouter listing, 2026-11-06); src does not import eval.
@@ -44,6 +47,22 @@ def cost_details(
     input_usd = (fresh * p_in + cached * p_read + written * p_write) / 1_000_000
     output_usd = completion * p_out / 1_000_000
     return {"input": input_usd, "output": output_usd, "total": input_usd + output_usd}
+
+
+def call_outcome(achieved: Set[str], *, handed_over: bool, failed: bool) -> Outcome:
+    """One label per call; the first that applies wins: error, handover, booked,
+    message_taken, info_given, abandoned."""
+    if failed:
+        return "error"
+    if handed_over:
+        return "handover"
+    if "booked" in achieved:
+        return "booked"
+    if "message_taken" in achieved:
+        return "message_taken"
+    if "info_given" in achieved:
+        return "info_given"
+    return "abandoned"
 
 
 def _ms(seconds: Any) -> float | None:
@@ -75,6 +94,9 @@ class CallTracer:
         self._enabled = True
         self._root: Any = None
         self._tools: dict[str, tuple[Any, float]] = {}
+        self._handed_over = False
+        self._failed = False
+        self._outcome_recorded = False
         self._safely(lambda: self._start(call_id), "start")
 
     @property
@@ -223,12 +245,36 @@ class CallTracer:
         (``safety.call_state.HandoverReason``), never anything the caller said."""
 
         def run() -> None:
+            self._handed_over = True
             span = self._observe(
                 self._root, name="handover", as_type="span", metadata={"reason": reason}
             )
             span.end()
 
         self._safely(run, "handover span")
+
+    def call_failed(self) -> None:
+        """The call cannot go on; its outcome will be "error"."""
+        self._failed = True
+
+    def record_outcome(self, achieved: Callable[[], Set[str]], *, failed: bool = False) -> None:
+        """One "outcome" span at the end of the call (the root span ended at the start).
+        ``achieved``: what the tools did (``ToolService.achieved``). Only the first call
+        records; later ones do nothing."""
+
+        def run() -> None:
+            if self._outcome_recorded:
+                return
+            self._outcome_recorded = True
+            outcome = call_outcome(
+                achieved(), handed_over=self._handed_over, failed=failed or self._failed
+            )
+            span = self._observe(
+                self._root, name="outcome", as_type="span", metadata={"outcome": outcome}
+            )
+            span.end()
+
+        self._safely(run, "outcome span")
 
     def finish(self) -> None:
         """End open tool spans, then forget the call's names. The root span was ended at the

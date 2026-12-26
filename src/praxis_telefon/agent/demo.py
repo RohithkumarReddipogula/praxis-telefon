@@ -262,17 +262,17 @@ async def tell_busy(ctx: Any, session: Any, reason: str, *, speak: bool = True) 
         await ctx.delete_room()
 
 
+def is_final_tts_error(error: Any) -> bool:
+    return getattr(error, "type", "") == "tts_error" and not getattr(error, "recoverable", True)
+
+
 def guard_tts(session: Any, on_failure: Callable[[], object]) -> None:
     """Call ``on_failure`` once when the voice fails for good (a final TTS error; LiveKit
     retries recoverable ones itself)."""
     fired: list[bool] = []
 
     def _on_error(ev: Any) -> None:
-        error = ev.error
-        final_tts = getattr(error, "type", "") == "tts_error" and not getattr(
-            error, "recoverable", True
-        )
-        if final_tts and not fired:
+        if is_final_tts_error(ev.error) and not fired:
             fired.append(True)
             logger.info(json.dumps({"event": "demo_tts_failed"}, separators=(",", ":")))
             on_failure()

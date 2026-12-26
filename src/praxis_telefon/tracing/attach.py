@@ -11,10 +11,12 @@ import logging
 import os
 import threading
 import uuid
+from collections.abc import Callable, Set
 from typing import Any
 
 from livekit.agents import AgentSession
 
+from praxis_telefon.agent.demo import is_final_tts_error
 from praxis_telefon.config import Settings
 from praxis_telefon.tracing.masking import Masker, NameRegistry, otel_hook
 from praxis_telefon.tracing.provider import ProviderLog, install
@@ -70,8 +72,15 @@ def call_id_of(ctx: Any) -> str:
     return uuid.uuid4().hex
 
 
-def attach_tracing(session: Any, ctx: Any, settings: Settings) -> CallTracer | None:
-    """Start tracing this call; None when tracing is off or unavailable."""
+def attach_tracing(
+    session: Any,
+    ctx: Any,
+    settings: Settings,
+    *,
+    achieved: Callable[[], Set[str]] = frozenset,
+) -> CallTracer | None:
+    """Start tracing this call; None when tracing is off or unavailable. ``achieved``
+    says what the call's tools did, for the outcome span."""
     if not settings.tracing_enabled:
         return None
     try:
@@ -92,9 +101,12 @@ def attach_tracing(session: Any, ctx: Any, settings: Settings) -> CallTracer | N
         )
         if not tracer.enabled:
             return None
-        _wire(session, tracer)
+        _wire(session, tracer, achieved, demo_mode=settings.demo_mode)
 
         async def shutdown(*_: Any) -> None:
+            # LiveKit closes the session before this runs. If no "close" event came, the
+            # session never started or did not close in time.
+            tracer.record_outcome(achieved, failed=True)
             tracer.finish()
             try:
                 await asyncio.wait_for(asyncio.to_thread(tracer.flush), FLUSH_TIMEOUT_S)
@@ -108,9 +120,34 @@ def attach_tracing(session: Any, ctx: Any, settings: Settings) -> CallTracer | N
         return None
 
 
-def _wire(session: AgentSession[Any], tracer: CallTracer) -> None:
-    from livekit.agents import ConversationItemAddedEvent, ToolExecutionUpdatedEvent
+def _wire(
+    session: AgentSession[Any],
+    tracer: CallTracer,
+    achieved: Callable[[], Set[str]],
+    *,
+    demo_mode: bool,
+) -> None:
+    from livekit.agents import (
+        CloseEvent,
+        CloseReason,
+        ConversationItemAddedEvent,
+        ErrorEvent,
+        ToolExecutionUpdatedEvent,
+    )
     from livekit.agents.llm import ChatMessage
+
+    @session.on("close")
+    def _on_close(ev: CloseEvent) -> None:
+        _guard(lambda: tracer.record_outcome(achieved, failed=ev.reason == CloseReason.ERROR))
+
+    @session.on("error")
+    def _on_error(ev: ErrorEvent) -> None:
+        def run() -> None:
+            # The demo hangs up on a dead voice (demo.guard_tts), without an ERROR close.
+            if demo_mode and is_final_tts_error(ev.error):
+                tracer.call_failed()
+
+        _guard(run)
 
     # LiveKit's component-level metrics events (the session-level one is deprecated).
     providers = ProviderLog()
