@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from langfuse.types import OtelSpanIdentifier
+from livekit.agents import Agent, AgentSession, ModelSettings, llm
+from livekit.plugins import openai
 
+from praxis_telefon.agent.main import attach_handover_report
+from praxis_telefon.agent.receptionist import Receptionist
+from praxis_telefon.agent.tool_service import ToolService
 from praxis_telefon.config import Settings
+from praxis_telefon.safety.messages import FIXED_MESSAGES
 from praxis_telefon.tracing import attach as attach_mod
 from praxis_telefon.tracing.attach import attach_tracing, call_id_of
 from praxis_telefon.tracing.masking import MASK, Masker, NameRegistry, otel_hook
 from praxis_telefon.tracing.recorder import CallTracer, cost_details
+from tests.conftest import NOW
 
 TRACE = "a" * 32
 NAME = "Erika Mustermann"
@@ -512,3 +521,127 @@ def test_every_span_sets_the_same_trace_name_and_keeps_its_own_name() -> None:
     names = {s.name: (s.attributes or {}).get("langfuse.trace.name") for s in spans}
     assert names == dict.fromkeys(names, "praxis-telefon")
     client.shutdown()
+
+
+# --- handovers to a human leave a marker on the trace ----------------------------------
+
+
+class HandoverCall:
+    """A real text-mode AgentSession with the real agent and tracer; fake LLM and Langfuse."""
+
+    def __init__(self, conn: sqlite3.Connection, client: Any, monkeypatch: pytest.MonkeyPatch):
+        async def node(*_: Any) -> Any:
+            yield "Gern."
+
+        monkeypatch.setattr(Agent.default, "llm_node", node)
+        self.client = client
+        self.tracer, _, _ = make(client, capture=True)
+        self.agent = Receptionist(ToolService(conn, lambda: NOW), on_handover=self.tracer.handover)
+
+    def run(self, *lines: str) -> list[str]:
+        """Say the caller's lines; returns the agent's replies."""
+
+        async def go() -> list[str]:
+            async with inference_llm() as model, AgentSession[None](llm=model) as session:
+                attach_handover_report(session, self.agent)
+                await session.start(self.agent)
+                for line in lines:
+                    await session.run(user_input=line)
+                return [
+                    item.text_content or ""
+                    for item in session.history.items
+                    if isinstance(item, llm.ChatMessage) and item.role == "assistant"
+                ]
+
+        return asyncio.run(go())
+
+    def markers(self) -> list[dict[str, Any]]:
+        return [s.kwargs for s in self.client.spans if s.kwargs.get("name") == "handover"]
+
+    def reasons(self) -> list[str]:
+        return [m["metadata"]["reason"] for m in self.markers()]
+
+
+def inference_llm() -> Any:
+    return openai.LLM(model="m", api_key="k", base_url="http://localhost:9")  # never called
+
+
+@pytest.mark.parametrize(
+    ("line", "reason"),
+    [
+        ("Ich habe starke Brustschmerzen.", "crisis"),
+        ("Ich will nicht mehr leben.", "crisis"),
+        ("Ich möchte mit einem Menschen sprechen.", "human_request"),
+    ],
+)
+def test_handover_is_marked_on_the_trace_without_caller_content(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch, line: str, reason: str
+) -> None:
+    call = HandoverCall(conn, FakeClient(), monkeypatch)
+    call.run("Guten Tag.", line, "Danke.")  # later turns add no second marker
+    (marker,) = call.markers()
+    assert marker["metadata"] == {"reason": reason}  # nothing else, even with capture on
+    assert set(marker) == {"name", "as_type", "metadata"}
+    assert all(s.ended for s in call.client.spans)
+
+
+def test_two_empty_transcripts_are_marked_once(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = HandoverCall(conn, FakeClient(), monkeypatch)
+
+    async def go() -> None:
+        async with inference_llm() as model, AgentSession[None](llm=model) as session:
+            attach_handover_report(session, call.agent)
+            await session.start(call.agent)
+            first = call.agent.on_unrecognized_speech()
+            await first
+            assert call.reasons() == []
+            await call.agent.on_unrecognized_speech()
+            await session.run(user_input="Ja.")
+
+    asyncio.run(go())
+    assert call.reasons() == ["handover_strikes"]
+
+
+def test_two_low_confidence_turns_are_marked(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = HandoverCall(conn, FakeClient(), monkeypatch)
+    ctx = call.agent.chat_ctx.copy()
+    for text in ("krr mbl", "hmpf grl"):
+        ctx.add_message(role="user", content=text).transcript_confidence = 0.1
+    asyncio.run(call.agent.update_chat_ctx(ctx))
+    call.agent.report_handovers()
+    call.agent.report_handovers()
+    assert call.reasons() == ["handover_strikes"]
+
+
+def test_a_discarded_preemptive_run_leaves_no_marker(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = HandoverCall(conn, FakeClient(), monkeypatch)
+    ctx = call.agent.chat_ctx.copy()
+    ctx.add_message(role="user", content="Ich will nicht mehr leben.")  # never committed
+
+    async def go() -> None:
+        _ = [c async for c in call.agent.llm_node(ctx, [], ModelSettings())]
+
+    asyncio.run(go())
+    call.agent.report_handovers()
+    assert call.markers() == []
+
+
+def test_a_failing_tracer_leaves_the_handover_message_alone(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = FakeClient()
+    call = HandoverCall(conn, client, monkeypatch)
+
+    def boom(**_: Any) -> Any:
+        raise RuntimeError("down")
+
+    client.spans[0].start_observation = boom  # type: ignore[method-assign]
+    replies = call.run("Ich habe starke Brustschmerzen.")
+    assert replies == [FIXED_MESSAGES[("emergency", "de")]]
+    assert call.tracer.enabled is False

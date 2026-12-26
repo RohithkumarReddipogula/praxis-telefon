@@ -218,6 +218,18 @@ class CallTracer:
 
         self._safely(run, "tool span end")
 
+    def handover(self, reason: str) -> None:
+        """Mark that the call was handed over to a human. ``reason`` is a fixed label
+        (``safety.call_state.HandoverReason``), never anything the caller said."""
+
+        def run() -> None:
+            span = self._observe(
+                self._root, name="handover", as_type="span", metadata={"reason": reason}
+            )
+            span.end()
+
+        self._safely(run, "handover span")
+
     def finish(self) -> None:
         """End open tool spans, then forget the call's names. The root span was ended at the
         start (see ``_start``), so the call's length is not recorded."""

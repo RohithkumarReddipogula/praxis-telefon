@@ -235,6 +235,15 @@ def attach_claim_check(session: AgentSession[Any]) -> None:
             logger.warning(json.dumps(record, separators=(",", ":")))
 
 
+def attach_handover_report(session: AgentSession[Any], agent: Receptionist) -> None:
+    """Report a handover once the caller's turn that caused it is in the conversation."""
+
+    @session.on("conversation_item_added")
+    def _on_item(ev: ConversationItemAddedEvent) -> None:
+        if isinstance(ev.item, ChatMessage) and ev.item.role == "user":
+            agent.report_handovers()
+
+
 @server.rtc_session(agent_name="praxis-telefon")
 async def entrypoint(ctx: JobContext) -> None:
     # Runs in the job process after LiveKit configured logging there.
@@ -246,13 +255,18 @@ async def entrypoint(ctx: JobContext) -> None:
     session = build_session(settings)
     attach_turn_logger(session)
     attach_claim_check(session)
-    attach_tracing(session, ctx, settings)  # no-op unless TRACING_ENABLED; never raises
+    tracer = attach_tracing(session, ctx, settings)  # no-op unless TRACING_ENABLED; never raises
     ctx.add_shutdown_callback(service.close)
     # Console mode: stop mic/speaker before the job loop closes (Ctrl+C traceback).
     ctx.add_shutdown_callback(release_console_audio)
 
     # record=False: do not upload call audio/transcripts to LiveKit Cloud observability.
-    agent = Receptionist(service, on_language_change=stt_switcher(settings, session))
+    agent = Receptionist(
+        service,
+        on_language_change=stt_switcher(settings, session),
+        on_handover=tracer.handover if tracer else None,
+    )
+    attach_handover_report(session, agent)
     # Caller spoke but STT produced nothing: counts as a strike (two in a row: handover).
     attach_unrecognized_speech(session, agent.on_unrecognized_speech)
     # Part C measurements: time to quiet on barge-in; finals after the turn was committed.

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import Counter
 from collections.abc import AsyncIterable, Callable
 from typing import Any, Literal
 
@@ -38,9 +39,11 @@ from praxis_telefon.safety.call_state import (
     Action,
     CallerTurn,
     Event,
+    HandoverReason,
     Mode,
     State,
     UnrecognizedSpeech,
+    handovers,
     replay,
 )
 from praxis_telefon.safety.messages import (
@@ -80,6 +83,7 @@ class Receptionist(Agent):
         self,
         service: ToolService,
         on_language_change: Callable[[Language], None] | None = None,
+        on_handover: Callable[[HandoverReason], None] | None = None,
     ) -> None:
         super().__init__(instructions=build_instructions(service.now()))
         self._service = service
@@ -90,6 +94,8 @@ class Receptionist(Agent):
         # Switches the Deepgram stream when the call language changes (option B,
         # main.stt_switcher); None in text mode or with a fixed STT_LANGUAGE.
         self._on_language_change = on_language_change
+        self._on_handover = on_handover
+        self._reported: Counter[HandoverReason] = Counter()
         service.booking_allowed = lambda: self.safety_state().mode is Mode.NORMAL
 
     # --- safety state ------------------------------------------------------------------
@@ -109,12 +115,23 @@ class Receptionist(Agent):
         """State from the committed conversation (used by the ToolService guard)."""
         return replay(self._events(self.chat_ctx))[0]
 
+    def report_handovers(self) -> None:
+        """Tell ``on_handover`` about handovers it has not heard of yet. Reads only the
+        committed conversation, so a discarded preemptive run reports nothing."""
+        if self._on_handover is None:
+            return
+        new = Counter(handovers(self._events(self.chat_ctx))) - self._reported
+        self._reported += new
+        for reason in new.elements():
+            self._on_handover(reason)
+
     def on_unrecognized_speech(self) -> Any:
         """Called when the caller spoke but STT produced nothing. Returns the SpeechHandle."""
         if self._switch_back_on_empty():
             self._pending = Action("switch_back", "de")
             return self.session.generate_reply(allow_interruptions=True)
         self._unrecognized_at.append(time.time())
+        self.report_handovers()  # no caller turn is committed for this one
         _, action = replay(self._events(self.chat_ctx))
         self._log(action, key=f"unrecognized-{len(self._unrecognized_at)}")
         if action.kind == "none":

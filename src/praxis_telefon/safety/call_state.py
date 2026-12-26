@@ -41,6 +41,9 @@ ActionKind = Literal[
     "none", "emergency", "suicide", "human_request", "handover_strikes", "repeat", "switch_back"
 ]  # switch_back: set by Receptionist (agent/call_language.py), never by replay
 
+# Why a call was handed over, as recorded on the trace. Both crisis kinds share one reason.
+HandoverReason = Literal["crisis", "human_request", "handover_strikes"]
+
 
 @dataclass(frozen=True)
 class CallerTurn:
@@ -102,6 +105,24 @@ def step(state: State, event: Event) -> tuple[State, Action]:
         new = replace(state, mode=Mode.HANDOVER, strikes=0)
         return new, Action("handover_strikes", state.language)
     return replace(state, strikes=strikes), Action("repeat", state.language)
+
+
+_HANDOVER_REASONS: dict[ActionKind, HandoverReason] = {
+    "emergency": "crisis",
+    "suicide": "crisis",
+    "human_request": "human_request",
+    "handover_strikes": "handover_strikes",
+}
+
+
+def handovers(events: Iterable[Event]) -> list[HandoverReason]:
+    """The reason of every handover in the call, in order."""
+    state, reasons = State(), []
+    for event in events:
+        state, action = step(state, event)
+        if (reason := _HANDOVER_REASONS.get(action.kind)) is not None:
+            reasons.append(reason)
+    return reasons
 
 
 def replay(events: Iterable[Event]) -> tuple[State, Action]:

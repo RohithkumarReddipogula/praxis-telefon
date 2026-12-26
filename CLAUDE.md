@@ -183,6 +183,10 @@ Done and pushed:
 - **No text leaves the process unless `TRACING_CAPTURE_CONTENT` is on** (user decision: patient
   speech never goes to a third party by default). Prompts are never sent, even then. Names the
   caller introduced and dates of birth are masked at creation and again in `mask_otel_spans`.
+- **Handovers** are marked by a `handover` span whose only metadata is `reason`: `crisis` (emergency and
+  suicide together, user decision 2026-12-26), `human_request` or `handover_strikes`. Reported from the
+  committed conversation (`Receptionist.report_handovers`), never from `llm_node`, whose preemptive runs
+  may be discarded. A repeated crisis phrase is marked again.
 - Rule: tracing may never change or break a call. Every entry point is guarded and logs only the
   exception class; keep it that way (tests in `tests/test_tracing.py`).
 - Langfuse cannot backdate spans, so `stt`/`llm` spans carry the real duration as `latency_ms`
