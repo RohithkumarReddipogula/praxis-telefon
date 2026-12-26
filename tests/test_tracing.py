@@ -11,7 +11,10 @@ from typing import Any, Literal
 
 import pytest
 from langfuse.types import OtelSpanIdentifier
+from livekit import rtc
 from livekit.agents import Agent, AgentSession, CloseEvent, CloseReason, ModelSettings, llm
+from livekit.agents.metrics import STTMetrics, TTSMetrics
+from livekit.agents.metrics.base import Metadata
 from livekit.plugins import openai
 
 from praxis_telefon.agent.main import attach_failure_guard, attach_handover_report
@@ -21,6 +24,7 @@ from praxis_telefon.config import Settings
 from praxis_telefon.safety.messages import FIXED_MESSAGES
 from praxis_telefon.tools.errors import SlotNotOffered
 from praxis_telefon.tracing import attach as attach_mod
+from praxis_telefon.tracing import speech_rates
 from praxis_telefon.tracing.attach import attach_tracing, call_id_of
 from praxis_telefon.tracing.masking import MASK, Masker, NameRegistry, otel_hook
 from praxis_telefon.tracing.recorder import CallTracer, cost_details
@@ -67,7 +71,9 @@ class BrokenClient:
         raise RuntimeError("down")
 
 
-def make(client: Any, *, capture: bool = False) -> tuple[CallTracer, Masker, NameRegistry]:
+def make(
+    client: Any, *, capture: bool = False, stt_language: str = "de"
+) -> tuple[CallTracer, Masker, NameRegistry]:
     registry = NameRegistry()
     masker = Masker(registry)
     tracer = CallTracer(
@@ -78,6 +84,7 @@ def make(client: Any, *, capture: bool = False) -> tuple[CallTracer, Masker, Nam
         model="anthropic/claude-haiku-5.5",
         capture_content=capture,
         call_id="RM_test",
+        stt_language=stt_language,
     )
     return tracer, masker, registry
 
@@ -808,3 +815,123 @@ def test_a_dead_provider_still_ends_the_call_in_error(
     error = SimpleNamespace(error=SimpleNamespace(type=kind, recoverable=False))
     call.run(events=(("error", error),))
     assert call.outcome() == "error"
+
+
+# --- speech costs (bug: only LLM spans had a cost) --------------------------------------
+
+
+def stt_metrics(audio_s: float) -> STTMetrics:
+    return STTMetrics(
+        label="stt",
+        request_id="r",
+        timestamp=0.0,
+        duration=0.0,
+        audio_duration=audio_s,
+        streamed=True,
+        metadata=Metadata(model_name="nova-3", model_provider="Deepgram"),
+    )
+
+
+def tts_metrics(characters: int) -> TTSMetrics:
+    return TTSMetrics(
+        label="tts",
+        request_id="r",
+        timestamp=0.0,
+        ttfb=0.2,
+        duration=0.9,
+        audio_duration=3.0,
+        cancelled=False,
+        characters_count=characters,
+        streamed=True,
+        metadata=Metadata(model_name="eleven_flash_v2_5", model_provider="ElevenLabs"),
+    )
+
+
+def spans_named(client: FakeClient, name: str) -> list[FakeSpan]:
+    return [s for s in client.spans if s.kwargs.get("name") == name]
+
+
+@pytest.fixture
+def rates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(speech_rates, "DEEPGRAM_USD_PER_MINUTE", 0.006)
+    monkeypatch.setattr(speech_rates, "DEEPGRAM_MULTI_USD_PER_MINUTE", 0.012)
+    monkeypatch.setattr(speech_rates, "ELEVENLABS_USD_PER_CHARACTER", 0.0001)
+
+
+def test_bug_no_speech_cost_stt_span_is_charged_for_the_audio_sent(rates: None) -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.stt_usage(stt_metrics(5.0))
+    tracer.stt_usage(stt_metrics(5.0))
+    tracer.caller_turn("Hallo", {"started_speaking_at": 1.0, "stopped_speaking_at": 2.0})
+    tracer.caller_turn("Ja", {})  # no new audio since: nothing to charge twice
+    first, second = spans_named(client, "stt")
+    assert first.kwargs["as_type"] == "generation"  # Langfuse keeps cost on generations only
+    assert first.kwargs["model"] == "nova-3"
+    assert first.kwargs["usage_details"] == {"audio_ms": 10_000}
+    assert first.kwargs["cost_details"] == pytest.approx({"input": 0.001, "total": 0.001})
+    assert second.kwargs["cost_details"] is None
+
+
+def test_bug_no_speech_cost_audio_after_the_last_turn_is_charged_once(rates: None) -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.stt_usage(stt_metrics(30.0))
+    tracer.record_outcome(frozenset)
+    tracer.finish()
+    (rest,) = spans_named(client, "stt")
+    assert rest.kwargs["cost_details"]["total"] == pytest.approx(0.003)
+    assert rest.ended
+
+
+def test_bug_no_speech_cost_multilingual_stt_has_its_own_rate(rates: None) -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client, stt_language="multi")
+    tracer.stt_usage(stt_metrics(60.0))
+    tracer.finish()
+    (span,) = spans_named(client, "stt")
+    assert span.kwargs["cost_details"]["total"] == pytest.approx(0.012)
+
+
+def test_bug_no_speech_cost_tts_span_is_charged_per_character(rates: None) -> None:
+    client = FakeClient()
+    tracer, _, _ = make(client, capture=True)
+    tracer.tts_call(tts_metrics(120))
+    (span,) = spans_named(client, "tts")
+    assert span.kwargs["as_type"] == "generation" and span.ended
+    assert span.kwargs["model"] == "eleven_flash_v2_5"
+    assert span.kwargs["usage_details"] == {"characters": 120}
+    assert span.kwargs["cost_details"] == pytest.approx({"input": 0.012, "total": 0.012})
+    assert span.kwargs["metadata"]["latency_ms"] == 900.0
+    assert span.kwargs.get("input") is None and span.kwargs.get("output") is None
+
+
+def test_an_unset_speech_rate_records_no_cost(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(speech_rates, "DEEPGRAM_USD_PER_MINUTE", None)
+    monkeypatch.setattr(speech_rates, "ELEVENLABS_USD_PER_CHARACTER", None)
+    client = FakeClient()
+    tracer, _, _ = make(client)
+    tracer.stt_usage(stt_metrics(10.0))
+    tracer.tts_call(tts_metrics(50))
+    tracer.finish()
+    for span in spans_named(client, "stt") + spans_named(client, "tts"):
+        assert span.kwargs["cost_details"] is None
+        assert span.kwargs["usage_details"]  # the quantity is still recorded
+    assert tracer.enabled
+
+
+def test_bug_no_speech_cost_session_stt_and_tts_metrics_reach_the_trace(
+    monkeypatch: pytest.MonkeyPatch, rates: None
+) -> None:
+    client = FakeClient()
+    monkeypatch.setattr(attach_mod, "get_client", lambda: client)
+    stt, tts = rtc.EventEmitter[str](), rtc.EventEmitter[str]()
+    session = SimpleNamespace(llm=None, stt=stt, tts=tts, on=lambda name: lambda fn: fn)
+    ctx = SimpleNamespace(add_shutdown_callback=lambda cb: None, job=None)
+    tracer = attach_tracing(session, ctx, settings(TRACING_ENABLED="true"))
+    assert tracer is not None
+    tts.emit("metrics_collected", tts_metrics(10))
+    stt.emit("metrics_collected", stt_metrics(6.0))
+    tracer.finish()
+    assert spans_named(client, "tts")[0].kwargs["cost_details"]["total"] == pytest.approx(0.001)
+    assert spans_named(client, "stt")[0].kwargs["cost_details"]["total"] == pytest.approx(0.0006)

@@ -71,7 +71,7 @@ the system of record, not by a model judging a model.
 | Result | **240 of 240 passed** (run of 2026-12-26) |
 | Confidence | Wilson and bootstrap intervals |
 | Incomplete runs | counted as failures, never discarded |
-| Regression tests in CI | **2,692** |
+| Regression tests in CI | **2,698** |
 
 Two approaches were dropped on the evidence. A keyword retrieval step, wrong in
 up to 28% of cases, was deleted. A multilingual STT model scored 8.8 points

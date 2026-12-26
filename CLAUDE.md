@@ -180,9 +180,15 @@ Done and pushed:
 
 - One Langfuse trace per call (trace id from the LiveKit room SID, never the room name: it holds
   the caller's number); spans `stt` (per caller turn), `llm` (generation: tokens, cost) and
-  `tool:<name>`, each with `latency_ms`. The trace is named `praxis-telefon` (`recorder.TRACE_NAME`,
+  `tool:<name>`, each with `latency_ms`; `tts` (generation, per synthesis request: characters, cost). The trace is named `praxis-telefon` (`recorder.TRACE_NAME`,
   set on every span through `_observe`; without it a call was named after one of its spans). Costs from `recorder.PRICES` (same numbers as
   `eval/leak_report.py`; update both).
+- **Speech costs** (`tracing/speech_rates.py`): public list prices read 2026-12-26 (Deepgram promo
+  rate per minute, ElevenLabs API rate per character), **not checked against the account's billing**;
+  `None` = no cost. Quantities are what LiveKit reports as billed: `STTMetrics.audio_duration` (all
+  audio sent, silence too, not the caller's speech time) on the next `stt` span, the rest in a last
+  one; `TTSMetrics.characters_count`. A killed process or an aborted stream can lose the last ~5 s
+  of STT audio.
 - **No text leaves the process unless `TRACING_CAPTURE_CONTENT` is on** (user decision: patient
   speech never goes to a third party by default). Prompts are never sent, even then. Names the
   caller introduced and dates of birth are masked at creation and again in `mask_otel_spans`.

@@ -1,4 +1,4 @@
-"""One Langfuse trace per call: spans for speech recognition, LLM calls and tool calls.
+"""One Langfuse trace per call: spans for speech recognition and synthesis, LLM and tool calls.
 
 Hard rule: tracing never affects a call. Every public method catches everything, logs the
 exception class only (never its text, which may hold data) and, after a failure in the
@@ -6,7 +6,7 @@ client, switches tracing off for the rest of the call. Without ``capture_content
 transcript, prompt, reply or tool argument is sent: only names, timings, token counts,
 costs and outcome codes.
 
-LiveKit reports an LLM or STT result after it has finished, and Langfuse cannot backdate a
+LiveKit reports an LLM, STT or TTS result after it has finished, and Langfuse cannot backdate a
 span, so those spans are created at that moment and carry their real duration as
 ``latency_ms`` in the metadata. Tool spans run from the tool's start to its end.
 """
@@ -17,6 +17,7 @@ import logging
 from collections.abc import Callable, Mapping, Set
 from typing import Any, Literal
 
+from praxis_telefon.tracing import speech_rates
 from praxis_telefon.tracing.masking import Masker, NameRegistry
 
 logger = logging.getLogger("praxis_telefon.tracing")
@@ -49,6 +50,18 @@ def cost_details(
     input_usd = (fresh * p_in + cached * p_read + written * p_write) / 1_000_000
     output_usd = completion * p_out / 1_000_000
     return {"input": input_usd, "output": output_usd, "total": input_usd + output_usd}
+
+
+def _speech_cost(quantity: float, usd_per_unit: float | None) -> dict[str, float] | None:
+    """None when the rate is unset: no cost is better than a guessed one."""
+    if usd_per_unit is None:
+        return None
+    usd = quantity * usd_per_unit
+    return {"input": usd, "total": usd}
+
+
+def _model_name(metrics: Any) -> str | None:
+    return getattr(getattr(metrics, "metadata", None), "model_name", None)
 
 
 def call_outcome(achieved: Set[str], *, handed_over: bool, failed: bool) -> Outcome:
@@ -88,6 +101,7 @@ class CallTracer:
         model: str,
         capture_content: bool = False,
         call_id: str = "",
+        stt_language: str = "de",
     ) -> None:
         self._client = client
         self._trace_id = trace_id
@@ -101,6 +115,9 @@ class CallTracer:
         self._handed_over = False
         self._failed = False
         self._outcome_recorded = False
+        self._stt_multi = stt_language == "multi"  # its own Deepgram rate
+        self._stt_audio_s = 0.0  # sent to Deepgram, not yet on a span
+        self._stt_model: str | None = None
         self._safely(lambda: self._start(call_id), "start")
 
     @property
@@ -162,16 +179,75 @@ class CallTracer:
                 ),
                 "confidence": confidence,
             }
+            self._stt_span(meta, output=self._text(text) if self._capture else None)
+
+        self._safely(run, "stt span")
+
+    def stt_usage(self, metrics: Any) -> None:
+        """Audio sent to speech recognition (LiveKit ``STTMetrics``, about every 5 s).
+        Deepgram bills all of it, silence too, so it is not the caller's speech time. It
+        goes on the next "stt" span."""
+
+        def run() -> None:
+            self._stt_audio_s += float(metrics.audio_duration)
+            self._stt_model = _model_name(metrics) or self._stt_model
+
+        self._safely(run, "stt usage")
+
+    def _stt_span(self, metadata: dict[str, Any], output: Any = None) -> None:
+        audio_s, self._stt_audio_s = self._stt_audio_s, 0.0
+        usage = cost = None
+        if audio_s > 0:
+            rate = (
+                speech_rates.DEEPGRAM_MULTI_USD_PER_MINUTE
+                if self._stt_multi
+                else speech_rates.DEEPGRAM_USD_PER_MINUTE
+            )
+            usage = {"audio_ms": round(audio_s * 1000)}
+            cost = _speech_cost(audio_s / 60, rate)
+        span = self._observe(
+            self._root,
+            name="stt",
+            as_type="generation",  # Langfuse keeps model and cost on generations only
+            model=self._stt_model,
+            usage_details=usage,
+            cost_details=cost,
+            metadata=metadata,
+            output=output,
+        )
+        span.end()
+
+    def _rest_of_stt_audio(self) -> None:
+        """Audio sent after the last caller turn: one more "stt" span, so it is counted."""
+
+        def run() -> None:
+            if self._stt_audio_s > 0:
+                self._stt_span({"after_last_turn": True})
+
+        self._safely(run, "stt span")
+
+    def tts_call(self, metrics: Any) -> None:
+        """One generation span per speech synthesis request (LiveKit ``TTSMetrics``). The
+        spoken text is not sent: the LLM span holds it when content capture is on."""
+
+        def run() -> None:
+            characters = int(metrics.characters_count)
             span = self._observe(
                 self._root,
-                name="stt",
-                as_type="span",
-                metadata=meta,
-                output=self._text(text) if self._capture else None,
+                name="tts",
+                as_type="generation",
+                model=_model_name(metrics),
+                usage_details={"characters": characters},
+                cost_details=_speech_cost(characters, speech_rates.ELEVENLABS_USD_PER_CHARACTER),
+                metadata={
+                    "latency_ms": _ms(metrics.duration),
+                    "ttfb_ms": _ms(metrics.ttfb),
+                    "cancelled": bool(metrics.cancelled),
+                },
             )
             span.end()
 
-        self._safely(run, "stt span")
+        self._safely(run, "tts span")
 
     def llm_call(
         self, metrics: Any, reply_text: str | None = None, provider: str | None = None
@@ -265,6 +341,7 @@ class CallTracer:
         """One "outcome" span at the end of the call (the root span ended at the start).
         ``achieved``: what the tools did (``ToolService.achieved``). Only the first call
         records; later ones do nothing."""
+        self._rest_of_stt_audio()
 
         def run() -> None:
             if self._outcome_recorded:
@@ -289,6 +366,7 @@ class CallTracer:
                 span.end()
             self._tools.clear()
 
+        self._rest_of_stt_audio()
         self._safely(run, "finish")
         self._registry.forget(self._trace_id)
 

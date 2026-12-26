@@ -97,6 +97,7 @@ def attach_tracing(
             model=settings.llm_model,
             capture_content=settings.tracing_capture_content,
             call_id=call_id,
+            stt_language=settings.stt_language,
         )
         if not tracer.enabled:
             return None
@@ -143,6 +144,13 @@ def _wire(
     if llm_on is not None:
         llm_on("metrics_collected", lambda m: _guard(lambda: _llm_metrics(tracer, m, providers)))
 
+    stt_on = getattr(getattr(session, "stt", None), "on", None)
+    if stt_on is not None:
+        stt_on("metrics_collected", lambda m: _guard(lambda: _stt_metrics(tracer, m)))
+    tts_on = getattr(getattr(session, "tts", None), "on", None)
+    if tts_on is not None:
+        tts_on("metrics_collected", lambda m: _guard(lambda: _tts_metrics(tracer, m)))
+
     @session.on("conversation_item_added")
     def _on_item(ev: ConversationItemAddedEvent) -> None:
         def run() -> None:
@@ -170,6 +178,16 @@ def _wire(
 def _llm_metrics(tracer: CallTracer, metrics: Any, providers: ProviderLog) -> None:
     if getattr(metrics, "type", "") == "llm_metrics":
         tracer.llm_call(metrics, provider=providers.pop(getattr(metrics, "request_id", None)))
+
+
+def _stt_metrics(tracer: CallTracer, metrics: Any) -> None:
+    if getattr(metrics, "type", "") == "stt_metrics":
+        tracer.stt_usage(metrics)
+
+
+def _tts_metrics(tracer: CallTracer, metrics: Any) -> None:
+    if getattr(metrics, "type", "") == "tts_metrics":
+        tracer.tts_call(metrics)
 
 
 def _guard(action: Any) -> None:

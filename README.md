@@ -21,7 +21,7 @@ This is a demo of a fictional practice (Hausarztpraxis Dr. Weber) with synthetic
 
 | Measure | Result | Source |
 |---|---|---|
-| Offline tests (Python) | 2,692, no keys or network needed | `uv run pytest` |
+| Offline tests (Python) | 2,698, no keys or network needed | `uv run pytest` |
 | Web tests (Node 24) | 69 | `cd web && npm test` |
 | Live LLM tests | 135 of 135 passed, about $0.11 per run | `tests/live/`, run of 2026-12-26 |
 | Scenario evaluation | 240 of 240 passed (100 %, 95 % interval 98.4 to 100 %), 48 scenarios x 5, $0.219 | `eval/harness`, run of 2026-12-26 |
@@ -82,7 +82,7 @@ browser: small page + token endpoint (Node, Railway, Amsterdam), Cloudflare Turn
 
 ## Tracing (optional)
 
-Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it). When it is on, each call is one trace, with the room SID as the call ID. Inside it: a span per caller turn of speech recognition, a generation per LLM request (model, input/output/cached tokens, cost), a span per tool call, a `handover` span when the call is handed over and an `outcome` span at the end. The speech, LLM and tool spans have `latency_ms`.
+Langfuse tracing is off unless `TRACING_ENABLED=true` (the demo does not set it). When it is on, each call is one trace, with the room SID as the call ID. Inside it: a span per caller turn of speech recognition (audio sent since the last one, cost), a generation per LLM request (model, input/output/cached tokens, cost), one per speech synthesis request (characters, cost), a span per tool call, a `handover` span when the call is handed over and an `outcome` span at the end. The speech, LLM and tool spans have `latency_ms`. Speech costs use public list prices from `tracing/speech_rates.py`, not the account's billing: check them against it.
 
 - **Handover:** the `handover` span carries only a `reason`: `crisis`, `human_request` or `handover_strikes`. Emergency and suicide phrases are deliberately recorded as the same coarse `crisis`, to keep health data out of a third-party processor: the trace does not say which of the two it was.
 - **Outcome:** the `outcome` span carries only one label for the whole call. The first that applies wins: `error`, `handover`, `booked` (booked or moved, and not cancelled again), `cancelled`, `message_taken`, `info_given` (an FAQ answer or bookings looked up) or `abandoned` (everything else, including slots offered but not booked).
