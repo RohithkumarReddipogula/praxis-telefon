@@ -66,9 +66,9 @@ the system of record, not by a model judging a model.
 
 | | |
 |---|---|
-| Scenarios | 46, held out |
+| Scenarios | 48 |
 | Runs each | 5 |
-| Result | **229 of 230 passed** |
+| Result | **240 of 240 passed** (run of 2026-12-26) |
 | Confidence | Wilson and bootstrap intervals |
 | Incomplete runs | counted as failures, never discarded |
 | Regression tests in CI | **2,692** |
