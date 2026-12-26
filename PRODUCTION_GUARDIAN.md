@@ -17,7 +17,8 @@ Each call produces one trace, named `praxis-telefon`, with a span per step.
 |---|---|
 | `call` (root) | call ID, content flag; written at call **start** |
 | `llm` | model, input and output tokens, cache reads, cost, serving provider, latency |
-| `stt` | model, latency |
+| `stt` | model, audio sent, cost, latency |
+| `tts` | model, characters, cost, latency |
 | `tool:*` | tool name, latency, error if raised |
 | `handover` | why the agent handed off to a human |
 | `outcome` | how the call ended |
@@ -45,17 +46,29 @@ The callers are patients of a medical practice.
 
 ## What a call costs
 
-Measured on trace `a5afdbec`, served by Amazon Bedrock.
+Measured on trace `36650321258a549c95e7e3bb531437b1`: one console call of about
+45 seconds, after speech costs were added in `5e8a442`.
 
-| | |
-|---|---|
-| Spans | 19 (1 root, 10 `llm`, 6 `stt`, 2 `tool`) |
-| Whole call | about **$0.002** |
-| First model call | $0.00082, writes the prompt cache |
-| Each call after | reads 6,400 to 7,100 tokens from cache at $0.00008 to $0.0002 |
-| Median latency | **1.6 s**, down from 9.5 s |
+| Part | Quantity | Cost | Share |
+|---|---|---|---|
+| Speech synthesis | 421 characters, 4 `tts` spans | $0.0168 | 78 % |
+| Speech recognition | 44.75 s of audio, 3 `stt` spans | $0.0036 | 17 % |
+| Model | 3 `llm` spans | $0.0011 | 5 % |
+| **Whole call** | 13 spans | **$0.0215** | 100 % |
 
-Caching does almost all the work. The only expensive request is the first.
+An earlier version of this section said about $0.002. That counted model calls
+only: speech recognition and synthesis had no cost, and synthesis had no span.
+
+These are public list prices (`tracing/speech_rates.py`), **not checked against
+the account's billing**. The Deepgram rate is promotional, and ElevenLabs
+credits can cost differently from its API price. One short call is not an
+average.
+
+Prompt caching lowers only the model share. The first model call writes the
+cache ($0.00083); the two after it read about 6,400 tokens from it ($0.00013 and
+$0.00016). Speech synthesis is where the money goes.
+
+Median latency, from the earlier trace `a5afdbec`: **1.6 s**, down from 9.5 s.
 
 ---
 

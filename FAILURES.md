@@ -36,6 +36,7 @@ on behaviour; † = failed only because the module or function did not exist yet
 | Traces named after random spans | console | spend slips past its budget alert | `6652788` | `test_every_span_sets_the_same_trace_name_and_keeps_its_own_name` |
 | Cancellation recorded as `info_given` | not recorded | wrong outcome figures | `f70601f` | `test_outcome_follows_what_the_tools_did` |
 | **STT, LLM or TTS dead: silence, line left open** (not deployed yet) | TTS error, reproduced | caller with an emergency hears nothing | `45d7dda` | `test_dead_provider_plays_the_apology_once_then_hangs_up` † |
+| **Call cost understated about tenfold ($0.002 reported, $0.0215 measured):** speech recognition and synthesis were never costed, and synthesis had no span at all | building the speech costs, then a traced console call | spend judged and budget alerts set on a fraction of the real cost | `5e8a442` | `test_bug_no_speech_cost_session_stt_and_tts_metrics_reach_the_trace` † |
 
 **Test and eval bugs:** a log privacy check matched digits in timestamps (flaky; `e0178fa`, fix is in
 the test: `test_privacy_check_ignores_pii_digits_inside_log_metadata`); scripted eval callers failed
