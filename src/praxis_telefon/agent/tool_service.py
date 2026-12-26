@@ -46,7 +46,7 @@ logger = logging.getLogger("praxis_telefon.tools")
 Clock = Callable[[], datetime]
 
 # What the call's successful tool calls achieved (for the trace's outcome span).
-Achievement = Literal["booked", "message_taken", "info_given"]
+Achievement = Literal["booked", "cancelled", "message_taken", "info_given"]
 
 
 @dataclass
@@ -89,6 +89,7 @@ class ToolService:
         # Set by the agent: False once the call is in emergency or message-only mode.
         self.booking_allowed: Callable[[], bool] = lambda: True
         self._booked_ids: set[int] = set()  # booked or moved in this call, not cancelled
+        self._cancelled = False
         self._message_taken = False
         self._informed = False
 
@@ -96,6 +97,7 @@ class ToolService:
     def achieved(self) -> frozenset[Achievement]:
         facts: tuple[tuple[Achievement, bool], ...] = (
             ("booked", bool(self._booked_ids)),
+            ("cancelled", self._cancelled),
             ("message_taken", self._message_taken),
             ("info_given", self._informed),
         )
@@ -226,7 +228,7 @@ class ToolService:
                 raise BookingNotVerified()
             result = scheduling.cancel(self._conn, now=self._clock(), booking_id=booking_id)
             self._booked_ids.discard(booking_id)
-            self._informed = True
+            self._cancelled = True
             if result.already_cancelled:
                 return f"Dieser Termin war bereits abgesagt ({result.slot.spoken})."
             return f"Abgesagt: {result.slot.spoken}."

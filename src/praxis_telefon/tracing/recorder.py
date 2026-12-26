@@ -26,7 +26,9 @@ logger = logging.getLogger("praxis_telefon.tracing")
 TRACE_NAME = "praxis-telefon"
 
 # How a call ended, the only field of its "outcome" span.
-Outcome = Literal["booked", "message_taken", "info_given", "handover", "abandoned", "error"]
+Outcome = Literal[
+    "booked", "cancelled", "message_taken", "info_given", "handover", "abandoned", "error"
+]
 
 # USD per million tokens: (input, cache read, cache write, output). Same source as
 # eval/leak_report.PRICES (OpenRouter listing, 2026-11-06); src does not import eval.
@@ -51,13 +53,15 @@ def cost_details(
 
 def call_outcome(achieved: Set[str], *, handed_over: bool, failed: bool) -> Outcome:
     """One label per call; the first that applies wins: error, handover, booked,
-    message_taken, info_given, abandoned."""
+    cancelled, message_taken, info_given, abandoned."""
     if failed:
         return "error"
     if handed_over:
         return "handover"
     if "booked" in achieved:
         return "booked"
+    if "cancelled" in achieved:
+        return "cancelled"
     if "message_taken" in achieved:
         return "message_taken"
     if "info_given" in achieved:

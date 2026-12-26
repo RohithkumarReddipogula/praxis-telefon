@@ -728,6 +728,16 @@ def book_and_cancel(service: ToolService) -> None:
     service.cancel(book(service))
 
 
+def cancel_and_message(service: ToolService) -> None:
+    book_and_cancel(service)
+    message(service)
+
+
+def cancel_and_rebook(service: ToolService) -> None:
+    book_and_cancel(service)
+    book(service)
+
+
 def failed_book(service: ToolService) -> None:
     with pytest.raises(SlotNotOffered):
         service.book(999_999, NAME, "1980-03-12")
@@ -740,7 +750,9 @@ def failed_book(service: ToolService) -> None:
         (book_and_message, "booked"),
         (message, "message_taken"),
         (lambda s: s.practice_info("parking", "de"), "info_given"),
-        (book_and_cancel, "info_given"),  # nothing left booked
+        (book_and_cancel, "cancelled"),  # nothing left booked
+        (cancel_and_message, "cancelled"),
+        (cancel_and_rebook, "booked"),
         (lambda s: s.practice_info("other", "de"), "abandoned"),  # "I don't know"
         (offered_slot, "abandoned"),  # heard the slots, hung up
         (failed_book, "abandoned"),

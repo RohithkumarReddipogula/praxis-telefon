@@ -189,8 +189,8 @@ Done and pushed:
   may be discarded. A repeated crisis phrase is marked again.
 - **Outcome** of each call: an `outcome` span at the end whose only metadata is `outcome`; the first that
   applies wins: `error` (session closed with ERROR, never closed, or a final TTS error in demo mode),
-  `handover`, `booked` (booked or moved, not cancelled again), `message_taken`, `info_given` (FAQ answer,
-  bookings looked up, or a cancellation: no label of its own), `abandoned` (slots offered but nothing
+  `handover`, `booked` (booked or moved, not cancelled again), `cancelled`, `message_taken`, `info_given`
+  (FAQ answer or bookings looked up), `abandoned` (slots offered but nothing
   booked counts here). The tool facts come from `ToolService.achieved`. Sent on the session's `close`
   event, with the shutdown callback as fallback.
 - Rule: tracing may never change or break a call. Every entry point is guarded and logs only the
