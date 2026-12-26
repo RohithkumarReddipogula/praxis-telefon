@@ -21,7 +21,7 @@ This is a demo of a fictional practice (Hausarztpraxis Dr. Weber) with synthetic
 
 | Measure | Result | Source |
 |---|---|---|
-| Offline tests (Python) | 2,674, no keys or network needed | `uv run pytest` |
+| Offline tests (Python) | 2,692, no keys or network needed | `uv run pytest` |
 | Web tests (Node 24) | 69 | `cd web && npm test` |
 | Live LLM tests | 135 of 135 passed, about $0.11 per run | `tests/live/`, run of 2026-12-26 |
 | Scenario evaluation | 240 of 240 passed (100 %, 95 % interval 98.4 to 100 %), 48 scenarios x 5, $0.219 | `eval/harness`, run of 2026-12-26 |
